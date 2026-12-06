@@ -9,14 +9,9 @@ from src.db.models import Base
 logger = logging.getLogger(__name__)
 
 # ==========================================
-# Database Setup (Postgres with SQLite in-memory fallback)
+# Database Setup
 # ==========================================
-try:
-    engine = create_engine(Config.DATABASE_URL)
-except Exception as e:
-    logger.warning(f"Could not initialize PostgreSQL engine with {Config.DATABASE_URL}: {e}. Using SQLite in-memory fallback.")
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
-
+engine = create_engine(Config.DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def get_db():
