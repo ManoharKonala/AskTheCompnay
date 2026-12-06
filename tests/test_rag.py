@@ -166,3 +166,26 @@ def test_f007_corrupt_file_raises_and_writes_dlq(tmp_path, monkeypatch):
         check_db.close()
         celery_mod.celery_app.conf.task_always_eager = False
         celery_mod.celery_app.conf.task_eager_propagates = False
+
+
+def test_f012_alembic_upgrade_head_creates_schema(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine, inspect
+    import src.db.connection as db_conn
+
+    db_path = tmp_path / "alembic_test.db"
+    mig_engine = create_engine(f"sqlite:///{db_path}")
+    monkeypatch.setattr(db_conn, "engine", mig_engine)
+    try:
+        db_conn.init_postgres()
+        inspector = inspect(mig_engine)
+        tables = set(inspector.get_table_names())
+        assert {
+            "users",
+            "documents",
+            "document_chunks",
+            "audit_logs",
+            "failed_ingestions",
+            "alembic_version",
+        }.issubset(tables)
+    finally:
+        mig_engine.dispose()

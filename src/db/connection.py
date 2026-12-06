@@ -1,10 +1,12 @@
 import logging
+import os
+from alembic import command
+from alembic.config import Config as AlembicConfig
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as rest
 from config import Config
-from src.db.models import Base
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +24,13 @@ def get_db():
         db.close()
 
 def init_postgres():
-    Base.metadata.create_all(bind=engine)
-    logger.info("PostgreSQL tables initialized.")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    alembic_cfg = AlembicConfig(os.path.join(repo_root, "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", os.path.join(repo_root, "alembic"))
+    with engine.begin() as conn:
+        alembic_cfg.attributes["connection"] = conn
+        command.upgrade(alembic_cfg, "head")
+    logger.info("PostgreSQL Alembic migrations applied (head).")
 
 # ==========================================
 # Qdrant Setup
