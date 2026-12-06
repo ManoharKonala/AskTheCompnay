@@ -447,12 +447,10 @@ async def query_rag(
     # 3. LLM Synthesis with Citation Validation & Confidence Gate
     answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
     
-    # 4. Cache Response in Redis (non-blocking)
-    chunk_groups = set()
-    for chunk in retrieved_chunks:
-        chunk_groups.update(chunk.get("allowed_groups", []))
-    
-    await run_in_threadpool(search.semantic_cache_set, query_text, answer, list(chunk_groups))
+    # 4. Cache Response in Redis only when retrieval succeeded and answer was not refused
+    if retrieved_chunks and citations and retrieved_chunks[0].get("rerank_score", 0.0) >= -3.0:
+        effective_groups = sorted(set(user_groups) | {"Public"})
+        await run_in_threadpool(search.semantic_cache_set, query_text, answer, effective_groups)
     
     # 5. Persist Audit Log in Postgres (non-blocking)
     def _record_query_audit():

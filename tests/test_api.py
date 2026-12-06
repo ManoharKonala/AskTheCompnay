@@ -1,3 +1,6 @@
+from unittest.mock import MagicMock, patch
+
+
 def test_register_and_login(client):
     # 1. Register
     res = client.post("/auth/register", json={
@@ -53,7 +56,6 @@ def test_admin_logs_rbac(client, db_session):
     assert res_admin.status_code == 200
     assert isinstance(res_admin.json(), dict)
 
-from unittest.mock import patch, MagicMock
 
 def test_ingest_endpoint(client, db_session):
     # Register & Login
@@ -143,3 +145,27 @@ def test_upload_file_endpoint(client, db_session, mock_celery):
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_celery.called
+
+
+def test_query_does_not_cache_empty_or_refused(client):
+    from src.main import app, get_llm_service, get_search_service
+
+    mock_search = MagicMock()
+    mock_search.semantic_cache_lookup.return_value = None
+    mock_search.search.return_value = []
+
+    mock_llm = MagicMock()
+    mock_llm.generate_answer.return_value = ("I could not find any relevant information.", [])
+
+    app.dependency_overrides[get_search_service] = lambda: mock_search
+    app.dependency_overrides[get_llm_service] = lambda: mock_llm
+
+    try:
+        client.post("/auth/register", json={"username": "asker2", "password": "pw"})
+        token = client.post("/auth/token", data={"username": "asker2", "password": "pw"}).json()["access_token"]
+        res = client.post("/query", json={"query": "unknown?"}, headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 200
+        assert not mock_search.semantic_cache_set.called
+    finally:
+        app.dependency_overrides.pop(get_search_service, None)
+        app.dependency_overrides.pop(get_llm_service, None)
