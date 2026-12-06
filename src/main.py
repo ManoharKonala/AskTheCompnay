@@ -187,6 +187,15 @@ class FailedIngestionResponse(BaseModel):
 # ==========================================
 # Authentication Dependency (Local JWT + OIDC)
 # ==========================================
+def _require_admin(user_payload: Dict[str, Any]) -> None:
+    groups = user_payload.get("groups", [])
+    if not isinstance(groups, list) or "admin" not in groups:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
+
+
 def get_current_user_payload(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
     if Config.AUTH_MODE == "oidc":
         payload = verify_oidc_token(token)
@@ -257,11 +266,7 @@ def update_user_groups(
     db: Session = Depends(get_db), 
     current_user: dict = Depends(get_current_user_payload)
 ):
-    if "admin" not in current_user.get("groups", []):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required"
-        )
+    _require_admin(current_user)
     user = db.query(User).filter(User.username == username).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -495,12 +500,7 @@ def get_audit_logs(
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
-    user_groups = user_payload.get("groups", [])
-    if "admin" not in user_groups:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required"
-        )
+    _require_admin(user_payload)
         
     logs = db.query(AuditLog).order_by(AuditLog.timestamp.desc()).offset(skip).limit(limit).all()
     total = db.query(AuditLog).count()
@@ -529,12 +529,7 @@ def get_dlq_records(
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
-    user_groups = user_payload.get("groups", [])
-    if "admin" not in user_groups:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required"
-        )
+    _require_admin(user_payload)
     
     query = db.query(FailedIngestion)
     if status_filter:
@@ -567,12 +562,7 @@ def retry_dlq_record(
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
-    user_groups = user_payload.get("groups", [])
-    if "admin" not in user_groups:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required"
-        )
+    _require_admin(user_payload)
         
     record = db.query(FailedIngestion).filter(FailedIngestion.id == dlq_id).first()
     if not record:

@@ -169,3 +169,120 @@ def test_query_does_not_cache_empty_or_refused(client):
     finally:
         app.dependency_overrides.pop(get_search_service, None)
         app.dependency_overrides.pop(get_llm_service, None)
+
+
+def test_admin_endpoints_reject_non_admin(client, db_session):
+    from src.db.models import FailedIngestion
+
+    client.post("/auth/register", json={"username": "regular_user", "password": "pw"})
+    token = client.post("/auth/token", data={"username": "regular_user", "password": "pw"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    failed = FailedIngestion(
+        filepath="minio://documents/bad.pdf",
+        source_type="pdf",
+        error_message="err",
+        retry_count=3,
+        status="FAILED",
+    )
+    db_session.add(failed)
+    db_session.commit()
+    db_session.refresh(failed)
+
+    assert client.get("/admin/logs", headers=headers).status_code == 403
+    assert client.get("/admin/dlq", headers=headers).status_code == 403
+    assert client.post(f"/admin/dlq/{failed.id}/retry", headers=headers).status_code == 403
+    assert client.put("/admin/users/regular_user/groups", json={"groups": ["admin"]}, headers=headers).status_code == 403
+
+
+def test_oidc_rejects_forged_unsigned_admin_token(client, monkeypatch):
+    import base64
+    import json
+    from config import Config
+    import src.auth.oidc as oidc_mod
+
+    def _b64u(data: dict) -> str:
+        raw = json.dumps(data).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    forged_token = (
+        _b64u({"alg": "none", "typ": "JWT"})
+        + "."
+        + _b64u({"sub": "attacker", "groups": ["admin"], "iss": "https://evil.example"})
+        + "."
+    )
+
+    monkeypatch.setattr(Config, "AUTH_MODE", "oidc")
+    monkeypatch.setattr(Config, "OIDC_ISSUER_URL", "")
+    monkeypatch.setattr(oidc_mod, "_jwks_client", None)
+
+    res = client.get("/admin/logs", headers={"Authorization": f"Bearer {forged_token}"})
+    assert res.status_code == 401
+
+    # Also fail closed when issuer IS configured but JWKS lookup fails
+    monkeypatch.setattr(Config, "OIDC_ISSUER_URL", "https://idp.example.com/realms/prod")
+    monkeypatch.setattr(Config, "OIDC_AUDIENCE", "askthecompany-app")
+    res2 = client.get("/admin/logs", headers={"Authorization": f"Bearer {forged_token}"})
+    assert res2.status_code == 401
+
+
+def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
+    import datetime
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from config import Config
+    import src.auth.oidc as oidc_mod
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+
+    class _FakeSigningKey:
+        key = public_key
+
+    class _FakeJWKS:
+        def get_signing_key_from_jwt(self, token):
+            return _FakeSigningKey()
+
+    monkeypatch.setattr(Config, "AUTH_MODE", "oidc")
+    monkeypatch.setattr(Config, "OIDC_ISSUER_URL", "https://idp.example.com/realms/prod")
+    monkeypatch.setattr(Config, "OIDC_AUDIENCE", "askthecompany-app")
+    monkeypatch.setattr(oidc_mod, "get_jwks_client", lambda: _FakeJWKS())
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    valid_token = pyjwt.encode(
+        {
+            "sub": "alice",
+            "groups": ["admin"],
+            "iss": "https://idp.example.com/realms/prod",
+            "aud": "askthecompany-app",
+            "exp": now + datetime.timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="RS256",
+    )
+    wrong_iss_token = pyjwt.encode(
+        {
+            "sub": "alice",
+            "groups": ["admin"],
+            "iss": "https://evil.example.com",
+            "aud": "askthecompany-app",
+            "exp": now + datetime.timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="RS256",
+    )
+    wrong_aud_token = pyjwt.encode(
+        {
+            "sub": "alice",
+            "groups": ["admin"],
+            "iss": "https://idp.example.com/realms/prod",
+            "aud": "other-app",
+            "exp": now + datetime.timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="RS256",
+    )
+
+    assert client.get("/admin/logs", headers={"Authorization": f"Bearer {wrong_iss_token}"}).status_code == 401
+    assert client.get("/admin/logs", headers={"Authorization": f"Bearer {wrong_aud_token}"}).status_code == 401
+    assert client.get("/admin/logs", headers={"Authorization": f"Bearer {valid_token}"}).status_code == 200
