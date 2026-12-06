@@ -89,3 +89,26 @@ def test_presidio_refuses_start_when_model_missing(mocker):
     mocker.patch("src.ingestion.pipeline.init_presidio", side_effect=RuntimeError("missing model"))
     with pytest.raises(RuntimeError):
         init_worker_pipeline()
+
+
+def test_f015_streamlit_escapes_script_payload():
+    from src.app import render_answer_card_html, render_chunk_card_html
+
+    ans_html = render_answer_card_html("<script>alert('xss')</script>Answer")
+    assert "<script>" not in ans_html
+    assert "&lt;script&gt;" in ans_html
+
+    chunk_html = render_chunk_card_html(
+        {
+            "source_type": "pdf<script>",
+            "filename": "<img src=x onerror=alert(1)>.pdf",
+            "rerank_score": 0.9,
+            "allowed_groups": ["<b>HR</b>"],
+            "text": "Hello <script>steal()</script>",
+        }
+    )
+    assert "<script>" not in chunk_html
+    assert "<img " not in chunk_html
+    assert "<b>HR</b>" not in chunk_html
+    assert "&lt;script&gt;" in chunk_html
+    assert "&lt;img " in chunk_html
