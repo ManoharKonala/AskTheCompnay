@@ -103,168 +103,162 @@ class IngestionPipeline:
         actual_filepath = filepath
         filename = os.path.basename(filepath)
         
-        if filepath.startswith("minio://"):
-            parts = filepath.replace("minio://", "").split("/")
-            bucket_name = parts[0]
-            object_name = "/".join(parts[1:])
-            filename = object_name
-            
-            import tempfile
-            from minio import Minio
-            from config import Config
-            minio_client = Minio(
-                Config.MINIO_ENDPOINT,
-                access_key=Config.MINIO_ACCESS_KEY,
-                secret_key=Config.MINIO_SECRET_KEY,
-                secure=Config.MINIO_SECURE
-            )
-            _, ext = os.path.splitext(object_name)
-            temp_fd, temp_path = tempfile.mkstemp(suffix=ext)
-            os.close(temp_fd)
-            minio_client.fget_object(bucket_name, object_name, temp_path)
-            actual_filepath = temp_path
-            is_temp = True
-
-        logger.info(f"Parsing {filename} ({source_type})...")
-        
-        parser = self.parsers.get(source_type)
-        if not parser:
-            logger.error(f"No parser found for source type: {source_type}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
         try:
-            chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
-        except Exception as e:
-            logger.error(f"Failed to parse {filename}: {e}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        if not chunks_data:
-            logger.warning(f"No text extracted from {filename}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        # MinHash Deduplication
-        unique_chunks_data = []
-        for chunk in chunks_data:
-            text = chunk["text_content"]
-            m = MinHash(num_perm=128)
-            for word in text.split():
-                m.update(word.encode('utf8'))
-            
-            # Check if duplicate exists
-            is_duplicate = False
-            if lsh:
-                result = lsh.query(m)
-                if len(result) > 0:
-                    is_duplicate = True
-                    logger.info(f"Duplicate chunk found and skipped: {result[0]}")
-            
-            if not is_duplicate:
-                unique_chunks_data.append(chunk)
-                if lsh:
-                    # Insert into LSH using a unique key
-                    lsh_key = f"{filename}_{chunk['chunk_index']}"
-                    lsh.insert(lsh_key, m)
-                    
-        chunks_data = unique_chunks_data
-        
-        if not chunks_data:
-            logger.warning(f"No unique chunks found in {filename} after deduplication.")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        logger.info(f"Extracted {len(chunks_data)} chunks. Generating embeddings...")
-        
-        # Extract text contents for embedding generation
-        texts = [c["text_content"] for c in chunks_data]
-        
-        # Compute embeddings in a single pass
-        embeddings_output = self.model.encode(
-            texts,
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False,
-            batch_size=1,
-            max_length=512
-        )
-        
-        dense_vecs = embeddings_output['dense_vecs']
-        sparse_vecs = embeddings_output['lexical_weights']
-        
-        # 1. Save Document metadata in PostgreSQL (Versioning)
-        existing_doc = db.query(Document).filter(Document.filename == filename, Document.source_type == source_type).order_by(Document.version.desc()).first()
-        
-        new_version = 1
-        if existing_doc:
-            new_version = existing_doc.version + 1
-            existing_doc.is_active = 0
-            db.commit()
-            
-        doc = Document(
-            filename=filename,
-            source_type=source_type,
-            filepath=filepath, # Keep the original reference path
-            version=new_version,
-            is_active=1
-        )
-        db.add(doc)
-        db.commit()
-        db.refresh(doc)
-        
-        # 2. Save Chunks in PostgreSQL & Qdrant
-        points = []
-        for idx, chunk_data in enumerate(chunks_data):
-            # Save chunk to Postgres to get a unique ID
-            db_chunk = DocumentChunk(
-                document_id=doc.id,
-                chunk_index=chunk_data["chunk_index"],
-                text_content=chunk_data["text_content"],
-                allowed_groups=chunk_data["allowed_groups"]
-            )
-            db.add(db_chunk)
-            db.flush() # Batch DB insert instead of commit
-            
-            # Prepare Qdrant sparse vector
-            qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
-            
-            # Prepare Qdrant point
-            point = rest.PointStruct(
-                id=db_chunk.id,
-                vector={
-                    "": dense_vecs[idx].tolist(),  # Default dense vector
-                    "text-sparse": qdrant_sparse  # Sparse vector
-                },
-                payload={
-                    "chunk_id": db_chunk.id,
-                    "document_id": doc.id,
-                    "filename": filename,
-                    "source_type": source_type,
-                    "text": chunk_data["text_content"],
-                    "allowed_groups": chunk_data["allowed_groups"]
-                }
-            )
-            points.append(point)
-            
-        # Upsert points into Qdrant
-        if points:
-            qdrant_client.upsert(
-                collection_name=COLLECTION_NAME,
-                points=points
-            )
-            logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
-            
-        db.commit() # Single commit for all chunks
-        if is_temp: 
+            if filepath.startswith("minio://"):
+                parts = filepath.replace("minio://", "").split("/")
+                bucket_name = parts[0]
+                object_name = "/".join(parts[1:])
+                filename = object_name
+
+                import tempfile
+                from minio import Minio
+                from config import Config
+                minio_client = Minio(
+                    Config.MINIO_ENDPOINT,
+                    access_key=Config.MINIO_ACCESS_KEY,
+                    secret_key=Config.MINIO_SECRET_KEY,
+                    secure=Config.MINIO_SECURE
+                )
+                _, ext = os.path.splitext(object_name)
+                temp_fd, temp_path = tempfile.mkstemp(suffix=ext)
+                os.close(temp_fd)
+                is_temp = True
+                actual_filepath = temp_path
+                minio_client.fget_object(bucket_name, object_name, temp_path)
+
+            logger.info(f"Parsing {filename} ({source_type})...")
+
+            parser = self.parsers.get(source_type)
+            if not parser:
+                logger.error(f"No parser found for source type: {source_type}")
+                raise ValueError(f"No parser found for source type: {source_type}")
+
             try:
-                os.remove(actual_filepath)
+                chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
             except Exception as e:
-                logger.warning(f"Could not remove temp file {actual_filepath}: {e}")
+                logger.error(f"Failed to parse {filename}: {e}")
+                raise
+
+            if not chunks_data:
+                logger.warning(f"No text extracted from {filename}")
+                return
+
+            # MinHash Deduplication
+            unique_chunks_data = []
+            for chunk in chunks_data:
+                text = chunk["text_content"]
+                m = MinHash(num_perm=128)
+                for word in text.split():
+                    m.update(word.encode('utf8'))
+
+                # Check if duplicate exists
+                is_duplicate = False
+                if lsh:
+                    result = lsh.query(m)
+                    if len(result) > 0:
+                        is_duplicate = True
+                        logger.info(f"Duplicate chunk found and skipped: {result[0]}")
+
+                if not is_duplicate:
+                    unique_chunks_data.append(chunk)
+                    if lsh:
+                        # Insert into LSH using a unique key
+                        lsh_key = f"{filename}_{chunk['chunk_index']}"
+                        lsh.insert(lsh_key, m)
+
+            chunks_data = unique_chunks_data
+
+            if not chunks_data:
+                logger.warning(f"No unique chunks found in {filename} after deduplication.")
+                return
+
+            logger.info(f"Extracted {len(chunks_data)} chunks. Generating embeddings...")
+
+            # Extract text contents for embedding generation
+            texts = [c["text_content"] for c in chunks_data]
+
+            # Compute embeddings in a single pass
+            embeddings_output = self.model.encode(
+                texts,
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=False,
+                batch_size=1,
+                max_length=512
+            )
+
+            dense_vecs = embeddings_output['dense_vecs']
+            sparse_vecs = embeddings_output['lexical_weights']
+
+            # 1. Save Document metadata in PostgreSQL (Versioning)
+            existing_doc = db.query(Document).filter(Document.filename == filename, Document.source_type == source_type).order_by(Document.version.desc()).first()
+
+            new_version = 1
+            if existing_doc:
+                new_version = existing_doc.version + 1
+                existing_doc.is_active = 0
+                db.commit()
+
+            doc = Document(
+                filename=filename,
+                source_type=source_type,
+                filepath=filepath, # Keep the original reference path
+                version=new_version,
+                is_active=1
+            )
+            db.add(doc)
+            db.commit()
+            db.refresh(doc)
+
+            # 2. Save Chunks in PostgreSQL & Qdrant
+            points = []
+            for idx, chunk_data in enumerate(chunks_data):
+                # Save chunk to Postgres to get a unique ID
+                db_chunk = DocumentChunk(
+                    document_id=doc.id,
+                    chunk_index=chunk_data["chunk_index"],
+                    text_content=chunk_data["text_content"],
+                    allowed_groups=chunk_data["allowed_groups"]
+                )
+                db.add(db_chunk)
+                db.flush() # Batch DB insert instead of commit
+
+                # Prepare Qdrant sparse vector
+                qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
+
+                # Prepare Qdrant point
+                point = rest.PointStruct(
+                    id=db_chunk.id,
+                    vector={
+                        "": dense_vecs[idx].tolist(),  # Default dense vector
+                        "text-sparse": qdrant_sparse  # Sparse vector
+                    },
+                    payload={
+                        "chunk_id": db_chunk.id,
+                        "document_id": doc.id,
+                        "filename": filename,
+                        "source_type": source_type,
+                        "text": chunk_data["text_content"],
+                        "allowed_groups": chunk_data["allowed_groups"]
+                    }
+                )
+                points.append(point)
+
+            # Upsert points into Qdrant
+            if points:
+                qdrant_client.upsert(
+                    collection_name=COLLECTION_NAME,
+                    points=points
+                )
+                logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
+
+            db.commit() # Single commit for all chunks
+        finally:
+            if is_temp and os.path.exists(actual_filepath):
+                try:
+                    os.remove(actual_filepath)
+                except Exception as e:
+                    logger.warning(f"Could not remove temp file {actual_filepath}: {e}")
 
     def run_ingestion(self, data_dir: str):
         db = SessionLocal()

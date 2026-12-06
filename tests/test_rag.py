@@ -112,3 +112,57 @@ def test_f015_streamlit_escapes_script_payload():
     assert "<b>HR</b>" not in chunk_html
     assert "&lt;script&gt;" in chunk_html
     assert "&lt;img " in chunk_html
+
+
+def test_f007_corrupt_file_raises_and_writes_dlq(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.db.models import Base, FailedIngestion
+    from src.ingestion.parsers import PDFParser
+    from src.ingestion.pipeline import IngestionPipeline
+    import src.celery_app as celery_mod
+
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-corrupt-garbage")
+    pdf_parser = PDFParser()
+    with patch("src.ingestion.parsers.partition", side_effect=RuntimeError("corrupt PDF stream")):
+        with pytest.raises(RuntimeError, match="corrupt PDF stream"):
+            pdf_parser.parse(str(corrupt_pdf), allowed_groups=["Engineering"])
+
+    corrupt_json = tmp_path / "broken_slack.json"
+    corrupt_json.write_text("{not valid json", encoding="utf-8")
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    fake_pipeline = IngestionPipeline.__new__(IngestionPipeline)
+    fake_pipeline.model = MagicMock()
+    from src.ingestion.parsers import SlackParser
+
+    fake_pipeline.parsers = {"slack": SlackParser()}
+
+    monkeypatch.setattr(celery_mod, "_pipeline", fake_pipeline)
+    monkeypatch.setattr("src.db.connection.SessionLocal", TestingSession)
+    celery_mod.celery_app.conf.task_always_eager = True
+    celery_mod.celery_app.conf.task_eager_propagates = True
+
+    res = celery_mod.ingest_file_task.apply(
+        args=[str(corrupt_json), "slack", ["Engineering"]],
+        retries=celery_mod.ingest_file_task.max_retries,
+        throw=False,
+    )
+    assert res.failed(), "Expected Celery task to fail on corrupt file instead of succeeding"
+
+    check_db = TestingSession()
+    try:
+        rows = check_db.query(FailedIngestion).all()
+        assert len(rows) == 1
+        assert rows[0].filepath == str(corrupt_json)
+        assert rows[0].status == "FAILED"
+        assert rows[0].allowed_groups == ["Engineering"]
+    finally:
+        check_db.close()
+        celery_mod.celery_app.conf.task_always_eager = False
+        celery_mod.celery_app.conf.task_eager_propagates = False

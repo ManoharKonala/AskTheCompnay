@@ -69,6 +69,7 @@ def ingest_file_task(
         return {"status": "success", "filepath": filepath, "retries": self.request.retries}
     except Exception as exc:
         logger.error(f"Error during ingestion of {filepath} (retry {self.request.retries}/{self.max_retries}): {exc}")
+        db.rollback()
         if self.request.retries >= self.max_retries:
             # Final retry failed: write to Dead Letter Queue (FailedIngestion table)
             try:

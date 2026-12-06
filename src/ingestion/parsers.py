@@ -194,7 +194,7 @@ class ExcelCSVParser(BaseParser):
             chunks_elements = chunk_by_title(elements)
         except Exception as e:
             logger.error(f"Unstructured parsing failed for {filepath}: {e}")
-            return []
+            raise
 
         chunks = []
         for idx, chunk in enumerate(chunks_elements):
@@ -218,7 +218,7 @@ class PDFParser(BaseParser):
             chunks_elements = chunk_by_title(elements)
         except Exception as e:
             logger.error(f"Unstructured parsing failed for {filepath}: {e}")
-            return []
+            raise
 
         chunks = []
         for idx, chunk in enumerate(chunks_elements):
