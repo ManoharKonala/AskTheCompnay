@@ -121,3 +121,84 @@ def test_semantic_cache_logic(mocker):
     service.redis_client = mocker.MagicMock()
     service.semantic_cache_set("query", "answer", [])
     assert not service.redis_client.hset.called
+
+
+def test_f008_active_version_filter_and_tombstone(tmp_path, mocker, monkeypatch):
+    from unittest.mock import MagicMock
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.db.models import Base, Document
+    import src.ingestion.pipeline as pipe_mod
+
+    # 1. Verify SearchService filters Qdrant queries to is_active=True
+    mocker.patch("src.retrieval.search.FlagReranker")
+    mocker.patch("redis.Redis.from_url")
+    mock_qdrant = MagicMock()
+    mock_qdrant.query_points.return_value.points = []
+    mocker.patch("src.retrieval.search.qdrant_client", mock_qdrant)
+    mock_llm = mocker.patch("src.retrieval.llm.LLMService")
+    mock_llm.return_value.generate_hyde.return_value = "hyde"
+
+    mock_pipeline = MagicMock()
+    mock_pipeline.model.encode.return_value = {
+        "dense_vecs": [[0.1, 0.2]],
+        "lexical_weights": [{"policy": 0.5}],
+    }
+    service = SearchService(pipeline=mock_pipeline)
+    service.search("policy", ["HR"])
+
+    query_filter = mock_qdrant.query_points.call_args.kwargs["query_filter"]
+    is_active_conds = [c for c in query_filter.must if c.key == "is_active"]
+    assert len(is_active_conds) == 1
+    assert is_active_conds[0].match.value is True
+
+    # 2. Verify IngestionPipeline tombstones prior Qdrant points and evicts cache
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = TestingSession()
+
+    ingest_qdrant = MagicMock()
+    monkeypatch.setattr(pipe_mod, "qdrant_client", ingest_qdrant)
+    monkeypatch.setattr(pipe_mod, "lsh", None)
+    mock_redis = MagicMock()
+    mock_redis.scan_iter.return_value = [b"cache:old-1", b"cache:old-2"]
+    monkeypatch.setattr(pipe_mod, "redis_client", mock_redis)
+
+    pipeline = pipe_mod.IngestionPipeline.__new__(pipe_mod.IngestionPipeline)
+    pipeline.model = MagicMock()
+    pipeline.model.encode.return_value = {
+        "dense_vecs": [MagicMock(tolist=lambda: [0.1, 0.2])],
+        "lexical_weights": [{"alpha": 0.8}],
+    }
+    fake_parser = MagicMock()
+    pipeline.parsers = {"confluence": fake_parser}
+
+    sample_file = tmp_path / "handbook.md"
+    sample_file.write_text("v1", encoding="utf-8")
+
+    try:
+        fake_parser.parse.return_value = [
+            {"chunk_index": 0, "text_content": "Version 1 rules", "allowed_groups": ["HR"]}
+        ]
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+
+        v1_points = ingest_qdrant.upsert.call_args.kwargs["points"]
+        assert v1_points[0].payload["is_active"] is True
+
+        fake_parser.parse.return_value = [
+            {"chunk_index": 0, "text_content": "Version 2 updated rules", "allowed_groups": ["HR"]}
+        ]
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+
+        docs = db.query(Document).order_by(Document.version.asc()).all()
+        assert len(docs) == 2
+        assert docs[0].is_active == 0
+        assert docs[1].is_active == 1
+
+        assert ingest_qdrant.set_payload.called
+        sp_kwargs = ingest_qdrant.set_payload.call_args.kwargs
+        assert sp_kwargs["payload"] == {"is_active": False}
+        assert mock_redis.delete.called
+    finally:
+        db.close()

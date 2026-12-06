@@ -190,7 +190,7 @@ class SearchService:
             values=qdrant_sparse.values
         )
         
-        # 2. Build Access Control Filter (ACLs)
+        # 2. Build Access Control Filter (ACLs + active document version only)
         # Match chunks whose allowed_groups intersect with user_groups OR have 'Public'
         allowed_list = list(set(user_groups + ["Public"]))
         acl_filter = rest.Filter(
@@ -198,7 +198,11 @@ class SearchService:
                 rest.FieldCondition(
                     key="allowed_groups",
                     match=rest.MatchAny(any=allowed_list)
-                )
+                ),
+                rest.FieldCondition(
+                    key="is_active",
+                    match=rest.MatchValue(value=True)
+                ),
             ]
         )
         

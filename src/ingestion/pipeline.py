@@ -191,12 +191,21 @@ class IngestionPipeline:
             sparse_vecs = embeddings_output['lexical_weights']
 
             # 1. Save Document metadata in PostgreSQL (Versioning)
-            existing_doc = db.query(Document).filter(Document.filename == filename, Document.source_type == source_type).order_by(Document.version.desc()).first()
+            latest_doc = db.query(Document).filter(
+                Document.filename == filename,
+                Document.source_type == source_type,
+            ).order_by(Document.version.desc()).first()
+            prior_active_docs = db.query(Document).filter(
+                Document.filename == filename,
+                Document.source_type == source_type,
+                Document.is_active == 1,
+            ).all()
+            prior_active_ids = [d.id for d in prior_active_docs]
 
-            new_version = 1
-            if existing_doc:
-                new_version = existing_doc.version + 1
-                existing_doc.is_active = 0
+            new_version = (latest_doc.version + 1) if latest_doc else 1
+            for old_doc in prior_active_docs:
+                old_doc.is_active = 0
+            if prior_active_docs:
                 db.commit()
 
             doc = Document(
@@ -238,6 +247,7 @@ class IngestionPipeline:
                         "document_id": doc.id,
                         "filename": filename,
                         "source_type": source_type,
+                        "is_active": True,
                         "text": chunk_data["text_content"],
                         "allowed_groups": chunk_data["allowed_groups"]
                     }
@@ -251,6 +261,30 @@ class IngestionPipeline:
                     points=points
                 )
                 logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
+
+            # Tombstone prior Qdrant chunks and evict stale semantic cache entries
+            if prior_active_ids:
+                qdrant_client.set_payload(
+                    collection_name=COLLECTION_NAME,
+                    payload={"is_active": False},
+                    points=rest.FilterSelector(
+                        filter=rest.Filter(
+                            must=[
+                                rest.FieldCondition(
+                                    key="document_id",
+                                    match=rest.MatchAny(any=prior_active_ids),
+                                )
+                            ]
+                        )
+                    ),
+                )
+                if redis_client:
+                    try:
+                        cache_keys = list(redis_client.scan_iter("cache:*"))
+                        if cache_keys:
+                            redis_client.delete(*cache_keys)
+                    except Exception as cache_err:
+                        logger.warning(f"Failed to evict semantic cache on document update: {cache_err}")
 
             db.commit() # Single commit for all chunks
         finally:
