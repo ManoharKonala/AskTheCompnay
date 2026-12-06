@@ -1,8 +1,8 @@
 import os
+import re
 import uuid
 import logging
 import tempfile
-import shutil
 import time
 from functools import lru_cache
 from contextlib import asynccontextmanager
@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 try:
     from prometheus_fastapi_instrumentator import Instrumentator
 except ImportError:
@@ -45,6 +45,7 @@ except ImportError:
         return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
 
 from config import Config
+from src.db import connection as db_connection
 from src.db.connection import get_db, init_dbs
 from src.db.models import User, AuditLog, FailedIngestion
 from src.auth.jwt import get_password_hash, verify_password, create_access_token, decode_access_token
@@ -71,10 +72,37 @@ limiter = Limiter(key_func=get_remote_address)
 # ==========================================
 # Application Lifespan & Initialization
 # ==========================================
+def seed_bootstrap_admin() -> None:
+    if Config.APP_ENV != "dev" and (
+        not Config.BOOTSTRAP_ADMIN_USER or not Config.BOOTSTRAP_ADMIN_PASSWORD
+    ):
+        raise RuntimeError(
+            "BOOTSTRAP_ADMIN_USER and BOOTSTRAP_ADMIN_PASSWORD must be set when APP_ENV != 'dev'."
+        )
+    if not Config.BOOTSTRAP_ADMIN_USER or not Config.BOOTSTRAP_ADMIN_PASSWORD:
+        return
+
+    db = db_connection.SessionLocal()
+    try:
+        existing = db.query(User).filter(User.username == Config.BOOTSTRAP_ADMIN_USER).first()
+        if not existing:
+            admin_user = User(
+                username=Config.BOOTSTRAP_ADMIN_USER,
+                hashed_password=get_password_hash(Config.BOOTSTRAP_ADMIN_PASSWORD),
+                groups=["admin", "Public"],
+            )
+            db.add(admin_user)
+            db.commit()
+            logger.info("Seeded bootstrap admin user '%s'.", Config.BOOTSTRAP_ADMIN_USER)
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Initializing database schemas and vector collections...")
     init_dbs()
+    seed_bootstrap_admin()
     logger.info("Application startup complete.")
     yield
     logger.info("Application shutdown.")
@@ -142,6 +170,7 @@ if Minio:
 # OAuth2 Scheme
 # ==========================================
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
+oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="auth/token", auto_error=False)
 
 # Thread-safe singleton service initialization
 @lru_cache(maxsize=1)
@@ -160,8 +189,9 @@ def get_search_service():
 # Pydantic Schemas
 # ==========================================
 class UserRegister(BaseModel):
-    username: str
-    password: str
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
 
 class UserUpdateGroups(BaseModel):
     groups: List[str]
@@ -196,6 +226,23 @@ def _require_admin(user_payload: Dict[str, Any]) -> None:
         )
 
 
+def _require_ingestor(user_payload: Dict[str, Any]) -> None:
+    groups = user_payload.get("groups", [])
+    if not isinstance(groups, list) or not ({"admin", "ingestor"} & set(groups)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin or ingestor privileges required",
+        )
+
+
+def _sanitize_filename(raw_name: Optional[str]) -> str:
+    base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
+    if not sanitized:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return sanitized
+
+
 def get_current_user_payload(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
     if Config.AUTH_MODE == "oidc":
         payload = verify_oidc_token(token)
@@ -210,17 +257,38 @@ def get_current_user_payload(token: str = Depends(oauth2_scheme)) -> Dict[str, A
         )
     return payload
 
+
+def get_optional_user_payload(
+    token: Optional[str] = Depends(oauth2_scheme_optional),
+) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    return get_current_user_payload(token)
+
 # ==========================================
 # Authentication Routes
 # ==========================================
 @app.post("/auth/register", status_code=status.HTTP_201_CREATED, tags=["Authentication"])
 @limiter.limit("5/minute")
-def register(request: Request, user_data: UserRegister, db: Session = Depends(get_db)):
+def register(
+    request: Request,
+    user_data: UserRegister,
+    db: Session = Depends(get_db),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user_payload),
+):
     if Config.AUTH_MODE == "oidc":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Local registration disabled. System is in OIDC mode (manage users in Keycloak/Okta)."
         )
+    if Config.APP_ENV != "dev":
+        if not current_user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Admin authentication required for registration",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        _require_admin(current_user)
     existing_user = db.query(User).filter(User.username == user_data.username).first()
     if existing_user:
         raise HTTPException(
@@ -318,6 +386,7 @@ def health_check(db: Session = Depends(get_db)):
 # ==========================================
 @app.post("/ingest", status_code=status.HTTP_200_OK, tags=["Ingestion"])
 async def trigger_ingestion(user_payload: Dict[str, Any] = Depends(get_current_user_payload)):
+    _require_ingestor(user_payload)
     try:
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
         seed_dir = os.path.join(project_root, 'data', 'seed')
@@ -364,8 +433,11 @@ async def upload_and_ingest(
     file: UploadFile = File(...), 
     user_payload: Dict[str, Any] = Depends(get_current_user_payload)
 ):
+    _require_ingestor(user_payload)
+    temp_filepath = None
     try:
-        ext = os.path.splitext(file.filename)[1].lower()
+        safe_filename = _sanitize_filename(file.filename)
+        ext = os.path.splitext(safe_filename)[1].lower()
         source_mapping = {
             ".md": "confluence",
             ".json": "slack",
@@ -376,22 +448,30 @@ async def upload_and_ingest(
         source_type = source_mapping.get(ext)
         if not source_type:
             raise HTTPException(status_code=400, detail=f"Unsupported file extension {ext}. Supported: .pdf, .md, .json, .csv, .xlsx")
-            
-        object_name = f"{uuid.uuid4()}_{file.filename}"
-        
-        # Save temp file in non-blocking threadpool
-        def _save_and_upload():
-            with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-                shutil.copyfileobj(file.file, temp_file)
-                temp_filepath = temp_file.name
-            try:
-                if minio_client:
-                    minio_client.fput_object("documents", object_name, temp_filepath)
-            finally:
-                if os.path.exists(temp_filepath):
-                    os.remove(temp_filepath)
 
-        await run_in_threadpool(_save_and_upload)
+        # Stream upload to temp file while enforcing MAX_UPLOAD_BYTES
+        total_bytes = 0
+        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
+            temp_filepath = temp_file.name
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > Config.MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds maximum allowed size of {Config.MAX_UPLOAD_BYTES} bytes",
+                    )
+                temp_file.write(chunk)
+
+        object_name = f"{uuid.uuid4()}_{safe_filename}"
+
+        def _upload_to_minio():
+            if minio_client:
+                minio_client.fput_object("documents", object_name, temp_filepath)
+
+        await run_in_threadpool(_upload_to_minio)
             
         # Dispatch Celery task with MinIO object URI
         task = ingest_file_task.delay(f"minio://documents/{object_name}", source_type)
@@ -404,6 +484,9 @@ async def upload_and_ingest(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Upload failed: {str(e)}"
         )
+    finally:
+        if temp_filepath and os.path.exists(temp_filepath):
+            os.remove(temp_filepath)
 
 # ==========================================
 # RAG Query Endpoint (Rate-limited & Monitored)

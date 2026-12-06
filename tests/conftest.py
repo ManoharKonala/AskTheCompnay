@@ -32,11 +32,14 @@ def project_root():
 @pytest.fixture(autouse=True)
 def init_test_db(monkeypatch):
     """Bind app DB engine/SessionLocal to in-memory SQLite and reset tables per test."""
+    from config import Config
     import src.db.connection as db_conn
     from src.db.models import Base
 
     monkeypatch.setattr(db_conn, "engine", engine)
     monkeypatch.setattr(db_conn, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_USER", "bootstrap_admin")
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", "BootstrapPass123!")
 
     Base.metadata.create_all(bind=engine)
     yield

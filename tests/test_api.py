@@ -1,97 +1,102 @@
 from unittest.mock import MagicMock, patch
 
 
+def _bootstrap_admin_headers(client):
+    token = client.post(
+        "/auth/token",
+        data={"username": "bootstrap_admin", "password": "BootstrapPass123!"},
+    ).json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_register_and_login(client):
-    # 1. Register
-    res = client.post("/auth/register", json={
-        "username": "testuser",
-        "password": "testpassword"
-    })
+    admin_headers = _bootstrap_admin_headers(client)
+
+    # 1. Register as bootstrap admin in production mode
+    res = client.post(
+        "/auth/register",
+        json={"username": "testuser", "password": "testpassword"},
+        headers=admin_headers,
+    )
     assert res.status_code == 201
     assert res.json() == {"message": "User registered successfully"}
-    
+
     # 2. Duplicate registration should fail
-    res_dup = client.post("/auth/register", json={
-        "username": "testuser",
-        "password": "testpassword"
-    })
+    res_dup = client.post(
+        "/auth/register",
+        json={"username": "testuser", "password": "testpassword"},
+        headers=admin_headers,
+    )
     assert res_dup.status_code == 400
-    
-    # 3. Login
-    login_res = client.post("/auth/token", data={
-        "username": "testuser",
-        "password": "testpassword"
-    })
+
+    # 3. Login returns token with minimum Public group
+    login_res = client.post(
+        "/auth/token",
+        data={"username": "testuser", "password": "testpassword"},
+    )
     assert login_res.status_code == 200
     assert "access_token" in login_res.json()
+    assert login_res.json()["groups"] == ["Public"]
 
-def test_admin_logs_rbac(client, db_session):
+
+def test_admin_logs_rbac(client):
+    admin_headers = _bootstrap_admin_headers(client)
+
     # Register non-admin
-    client.post("/auth/register", json={
-        "username": "guest",
-        "password": "guestpassword"
-    })
-    token = client.post("/auth/token", data={"username": "guest", "password": "guestpassword"}).json()["access_token"]
-    
+    client.post(
+        "/auth/register",
+        json={"username": "guest", "password": "guestpassword"},
+        headers=admin_headers,
+    )
+    token = client.post(
+        "/auth/token",
+        data={"username": "guest", "password": "guestpassword"},
+    ).json()["access_token"]
+
     # Non-admin access should be forbidden
     res = client.get("/admin/logs", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 403
-    
-    # Register admin
-    client.post("/auth/register", json={
-        "username": "admin",
-        "password": "adminpassword"
-    })
-    
-    # Elevate via DB directly since we need an admin to make an admin
-    from src.db.models import User
-    admin_user = db_session.query(User).filter(User.username == "admin").first()
-    admin_user.groups = ["admin"]
-    db_session.commit()
 
-    admin_token = client.post("/auth/token", data={"username": "admin", "password": "adminpassword"}).json()["access_token"]
-    
     # Admin access should succeed
-    res_admin = client.get("/admin/logs", headers={"Authorization": f"Bearer {admin_token}"})
+    res_admin = client.get("/admin/logs", headers=admin_headers)
     assert res_admin.status_code == 200
     assert isinstance(res_admin.json(), dict)
 
 
-def test_ingest_endpoint(client, db_session):
-    # Register & Login
-    client.post("/auth/register", json={"username": "ingestor", "password": "pw"})
-    from src.db.models import User
-    user = db_session.query(User).filter(User.username == "ingestor").first()
-    user.groups = ["admin"]
-    db_session.commit()
-    
-    token = client.post("/auth/token", data={"username": "ingestor", "password": "pw"}).json()["access_token"]
-    
+def test_ingest_endpoint(client):
+    admin_headers = _bootstrap_admin_headers(client)
+
     with patch("src.main.ingest_file_task.delay") as mock_celery:
-        res = client.post("/ingest", headers={"Authorization": f"Bearer {token}"})
+        res = client.post("/ingest", headers=admin_headers)
         assert res.status_code == 200
         assert "Dispatched" in res.json()["message"]
         assert mock_celery.called
 
+
 def test_query_endpoint(client):
-    from src.main import app, get_search_service, get_llm_service
-    
+    from src.main import app, get_llm_service, get_search_service
+
     mock_search = MagicMock()
     mock_search.semantic_cache_lookup.return_value = None
-    mock_search.search.return_value = [{"id": 1, "text": "foo", "filename": "bar", "source_type": "pdf", "allowed_groups": ["Public"]}]
-    
+    mock_search.search.return_value = [
+        {"id": 1, "text": "foo", "filename": "bar", "source_type": "pdf", "allowed_groups": ["Public"]}
+    ]
+
     mock_llm = MagicMock()
     mock_llm.generate_answer.return_value = ("Hello World", ["bar"])
-    
+
     app.dependency_overrides[get_search_service] = lambda: mock_search
     app.dependency_overrides[get_llm_service] = lambda: mock_llm
-    
+
     try:
-        # Login
-        client.post("/auth/register", json={"username": "asker", "password": "pw"})
+        admin_headers = _bootstrap_admin_headers(client)
+        client.post(
+            "/auth/register",
+            json={"username": "asker", "password": "pw"},
+            headers=admin_headers,
+        )
         token = client.post("/auth/token", data={"username": "asker", "password": "pw"}).json()["access_token"]
-        
-        # Run query
+
         res = client.post("/query", json={"query": "hello?"}, headers={"Authorization": f"Bearer {token}"})
         assert res.status_code == 200
         data = res.json()
@@ -102,46 +107,42 @@ def test_query_endpoint(client):
         app.dependency_overrides.pop(get_search_service, None)
         app.dependency_overrides.pop(get_llm_service, None)
 
+
 def test_dlq_endpoints(client, db_session, mock_celery):
-    from src.db.models import User, FailedIngestion
-    # Register & make admin
-    client.post("/auth/register", json={"username": "dlq_admin", "password": "pw"})
-    admin_user = db_session.query(User).filter(User.username == "dlq_admin").first()
-    admin_user.groups = ["admin"]
-    
-    # Create sample DLQ record
+    from src.db.models import FailedIngestion
+
+    admin_headers = _bootstrap_admin_headers(client)
+
     failed_task = FailedIngestion(
         filepath="minio://documents/bad.pdf",
         source_type="pdf",
         error_message="Corrupted header",
         retry_count=3,
-        status="FAILED"
+        status="FAILED",
     )
     db_session.add(failed_task)
     db_session.commit()
-    
-    token = client.post("/auth/token", data={"username": "dlq_admin", "password": "pw"}).json()["access_token"]
-    
+
     # 1. Fetch DLQ
-    res = client.get("/admin/dlq", headers={"Authorization": f"Bearer {token}"})
+    res = client.get("/admin/dlq", headers=admin_headers)
     assert res.status_code == 200
     data = res.json()
     assert data["total"] >= 1
     assert data["records"][0]["error_message"] == "Corrupted header"
-    
+
     # 2. Retry DLQ Task
     rec_id = data["records"][0]["id"]
-    retry_res = client.post(f"/admin/dlq/{rec_id}/retry", headers={"Authorization": f"Bearer {token}"})
+    retry_res = client.post(f"/admin/dlq/{rec_id}/retry", headers=admin_headers)
     assert retry_res.status_code == 200
     assert retry_res.json()["status"] == "success"
     assert mock_celery.called
 
-def test_upload_file_endpoint(client, db_session, mock_celery):
-    client.post("/auth/register", json={"username": "uploader", "password": "pw"})
-    token = client.post("/auth/token", data={"username": "uploader", "password": "pw"}).json()["access_token"]
-    
+
+def test_upload_file_endpoint(client, mock_celery):
+    admin_headers = _bootstrap_admin_headers(client)
+
     files = {"file": ("test_doc.md", b"# Sample Confluence Content", "text/markdown")}
-    res = client.post("/ingest/file", headers={"Authorization": f"Bearer {token}"}, files=files)
+    res = client.post("/ingest/file", headers=admin_headers, files=files)
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_celery.called
@@ -161,7 +162,12 @@ def test_query_does_not_cache_empty_or_refused(client):
     app.dependency_overrides[get_llm_service] = lambda: mock_llm
 
     try:
-        client.post("/auth/register", json={"username": "asker2", "password": "pw"})
+        admin_headers = _bootstrap_admin_headers(client)
+        client.post(
+            "/auth/register",
+            json={"username": "asker2", "password": "pw"},
+            headers=admin_headers,
+        )
         token = client.post("/auth/token", data={"username": "asker2", "password": "pw"}).json()["access_token"]
         res = client.post("/query", json={"query": "unknown?"}, headers={"Authorization": f"Bearer {token}"})
         assert res.status_code == 200
@@ -174,7 +180,12 @@ def test_query_does_not_cache_empty_or_refused(client):
 def test_admin_endpoints_reject_non_admin(client, db_session):
     from src.db.models import FailedIngestion
 
-    client.post("/auth/register", json={"username": "regular_user", "password": "pw"})
+    admin_headers = _bootstrap_admin_headers(client)
+    client.post(
+        "/auth/register",
+        json={"username": "regular_user", "password": "pw"},
+        headers=admin_headers,
+    )
     token = client.post("/auth/token", data={"username": "regular_user", "password": "pw"}).json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -286,3 +297,62 @@ def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
     assert client.get("/admin/logs", headers={"Authorization": f"Bearer {wrong_iss_token}"}).status_code == 401
     assert client.get("/admin/logs", headers={"Authorization": f"Bearer {wrong_aud_token}"}).status_code == 401
     assert client.get("/admin/logs", headers={"Authorization": f"Bearer {valid_token}"}).status_code == 200
+
+
+def test_f004_registration_restricted_and_no_role_escalation(client, monkeypatch):
+    import pytest
+    from config import Config
+    from src.main import seed_bootstrap_admin
+
+    monkeypatch.setattr(Config, "APP_ENV", "production")
+    # Unauthenticated registration must be rejected in production
+    res_unauth = client.post("/auth/register", json={"username": "attacker", "password": "pw"})
+    assert res_unauth.status_code == 401
+
+    # Missing bootstrap admin in production must fail startup
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", "")
+    with pytest.raises(RuntimeError):
+        seed_bootstrap_admin()
+
+    # Passing groups/role in registration payload must be rejected even in dev mode
+    monkeypatch.setattr(Config, "APP_ENV", "dev")
+    res_esc = client.post(
+        "/auth/register",
+        json={"username": "attacker2", "password": "pw", "groups": ["admin"]},
+    )
+    assert res_esc.status_code == 422
+
+
+def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(client, db_session, monkeypatch, mock_celery):
+    from config import Config
+    from src.db.models import User
+
+    monkeypatch.setattr(Config, "APP_ENV", "dev")
+    client.post("/auth/register", json={"username": "public_user", "password": "pw"})
+    pub_token = client.post("/auth/token", data={"username": "public_user", "password": "pw"}).json()["access_token"]
+
+    # Public user must get 403 on /ingest and /ingest/file
+    assert client.post("/ingest", headers={"Authorization": f"Bearer {pub_token}"}).status_code == 403
+    files = {"file": ("../../etc/evil.md", b"# test", "text/markdown")}
+    assert (
+        client.post("/ingest/file", headers={"Authorization": f"Bearer {pub_token}"}, files=files).status_code == 403
+    )
+
+    # Elevate to ingestor and check filename sanitization + upload size cap
+    u = db_session.query(User).filter(User.username == "public_user").first()
+    u.groups = ["ingestor"]
+    db_session.commit()
+    ing_token = client.post("/auth/token", data={"username": "public_user", "password": "pw"}).json()["access_token"]
+
+    res_ok = client.post("/ingest/file", headers={"Authorization": f"Bearer {ing_token}"}, files=files)
+    assert res_ok.status_code == 200
+    dispatched_uri = mock_celery.call_args[0][0]
+    assert ".." not in dispatched_uri
+    assert dispatched_uri.endswith("_evil.md")
+
+    monkeypatch.setattr(Config, "MAX_UPLOAD_BYTES", 10)
+    big_files = {"file": ("big.md", b"0123456789abcdef", "text/markdown")}
+    res_big = client.post(
+        "/ingest/file", headers={"Authorization": f"Bearer {ing_token}"}, files=big_files
+    )
+    assert res_big.status_code == 413

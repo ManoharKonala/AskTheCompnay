@@ -8,6 +8,11 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 load_dotenv()
 
 class Config:
+    APP_ENV = os.getenv("APP_ENV", "production").lower()
+    BOOTSTRAP_ADMIN_USER = os.getenv("BOOTSTRAP_ADMIN_USER", "")
+    BOOTSTRAP_ADMIN_PASSWORD = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+    MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25")) * 1024 * 1024
+
     QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
     QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
 
