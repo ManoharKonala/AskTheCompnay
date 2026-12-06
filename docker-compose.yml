@@ -14,7 +14,7 @@ services:
     image: postgres:15-alpine
     environment:
       POSTGRES_USER: askthecompany
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-your_secure_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_DB: askthecompany
     ports:
       - "5432:5432"
@@ -34,8 +34,8 @@ services:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -61,12 +61,12 @@ services:
     image: quay.io/keycloak/keycloak:24.0
     command: start-dev
     environment:
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-kcadmin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?KEYCLOAK_ADMIN_PASSWORD must be set in .env}
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://postgres:5432/askthecompany
       KC_DB_USERNAME: askthecompany
-      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-your_secure_password}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       KC_DB_SCHEMA: keycloak
     ports:
       - "8080:8080"
@@ -101,10 +101,10 @@ services:
     ports:
       - "3002:3000"
     environment:
-      - DATABASE_URL=postgresql://askthecompany:${POSTGRES_PASSWORD}@postgres:5432/askthecompany
-      - NEXTAUTH_URL=http://localhost:3002
-      - NEXTAUTH_SECRET=mysecret
-      - SALT=mysalt
+      - DATABASE_URL=postgresql://askthecompany:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/askthecompany
+      - NEXTAUTH_URL=${LANGFUSE_NEXTAUTH_URL:-http://localhost:3002}
+      - NEXTAUTH_SECRET=${LANGFUSE_NEXTAUTH_SECRET:?LANGFUSE_NEXTAUTH_SECRET must be set in .env}
+      - SALT=${LANGFUSE_SALT:?LANGFUSE_SALT must be set in .env}
     restart: always
 
   prometheus:

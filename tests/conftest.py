@@ -40,6 +40,10 @@ def init_test_db(monkeypatch):
     monkeypatch.setattr(db_conn, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_USER", "bootstrap_admin")
     monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", "BootstrapPass123!")
+    monkeypatch.setattr(Config, "JWT_SECRET", "test_jwt_secret_at_least_32_chars_long")
+    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", "TestPostgresPass123!")
+    monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", "test_minio_access_key")
+    monkeypatch.setattr(Config, "MINIO_SECRET_KEY", "test_minio_secret_key")
 
     Base.metadata.create_all(bind=engine)
     yield

@@ -30,6 +30,7 @@ _pipeline = None
 @worker_init.connect
 def init_worker_pipeline(**kwargs):
     global _pipeline
+    Config.validate_runtime_secrets()
     from src.ingestion.pipeline import IngestionPipeline
     logger.info("Loading IngestionPipeline (BGE-M3) for Celery worker...")
     _pipeline = IngestionPipeline()

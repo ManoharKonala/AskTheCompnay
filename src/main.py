@@ -101,6 +101,7 @@ def seed_bootstrap_admin() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    Config.validate_runtime_secrets()
     logger.info("Initializing database schemas and vector collections...")
     init_dbs()
     seed_bootstrap_admin()

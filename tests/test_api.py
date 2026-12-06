@@ -398,3 +398,24 @@ def test_f005_upload_requires_valid_explicit_allowed_groups(client, mock_celery)
     )
     assert res_ok.status_code == 200
     assert mock_celery.call_args[0][2] == ["HR", "Management"]
+
+
+def test_f013_refuses_default_or_missing_secrets_in_production(monkeypatch):
+    import pytest
+    from config import Config
+
+    monkeypatch.setattr(Config, "APP_ENV", "production")
+    monkeypatch.setattr(Config, "JWT_SECRET", "super_secret_key_change_me_in_production")
+    with pytest.raises(RuntimeError):
+        Config.validate_runtime_secrets()
+
+    monkeypatch.setattr(Config, "JWT_SECRET", "a_real_random_secret_value_for_tests_32chars")
+    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", "your_secure_password")
+    with pytest.raises(RuntimeError):
+        Config.validate_runtime_secrets()
+
+    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", "StrongPgPass!23")
+    monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", "minioadmin")
+    monkeypatch.setattr(Config, "MINIO_SECRET_KEY", "minioadmin")
+    with pytest.raises(RuntimeError):
+        Config.validate_runtime_secrets()

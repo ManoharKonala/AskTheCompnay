@@ -25,7 +25,7 @@ class Config:
     QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
 
     POSTGRES_USER = os.getenv("POSTGRES_USER", "askthecompany")
-    POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "your_secure_password")
+    POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
     POSTGRES_DB = os.getenv("POSTGRES_DB", "askthecompany")
     POSTGRES_HOST = os.getenv("POSTGRES_HOST", "localhost")
     POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
@@ -34,8 +34,8 @@ class Config:
     REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
     MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
-    MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-    MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
+    MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "")
+    MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "")
     MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
 
     OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
@@ -48,7 +48,7 @@ class Config:
 
     # Authentication Mode: "local" (JWT) or "oidc" (Keycloak/Okta)
     AUTH_MODE = os.getenv("AUTH_MODE", "local").lower()
-    JWT_SECRET = os.getenv("JWT_SECRET", "super_secret_key_change_me_in_production")
+    JWT_SECRET = os.getenv("JWT_SECRET", "")
     OIDC_ISSUER_URL = os.getenv("OIDC_ISSUER_URL", "http://localhost:8080/realms/askthecompany")
     OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "askthecompany-app")
     OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", None)
@@ -57,3 +57,39 @@ class Config:
     CORS_ORIGINS = [
         origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8501").split(",") if origin.strip()
     ]
+
+    _INSECURE_DEFAULTS = {
+        "super_secret_key_change_me_in_production",
+        "your_secure_password",
+        "minioadmin",
+        "admin",
+        "admin123",
+        "password",
+        "changeme",
+        "mysecret",
+        "mysalt",
+        "secret",
+    }
+
+    @classmethod
+    def validate_runtime_secrets(cls) -> None:
+        """Fail fast outside explicit dev mode if critical secrets are missing or insecure defaults."""
+        if cls.APP_ENV == "dev":
+            return
+
+        errors = []
+        if not cls.JWT_SECRET or cls.JWT_SECRET in cls._INSECURE_DEFAULTS or len(cls.JWT_SECRET) < 16:
+            errors.append("JWT_SECRET")
+        if not cls.POSTGRES_PASSWORD or cls.POSTGRES_PASSWORD in cls._INSECURE_DEFAULTS:
+            errors.append("POSTGRES_PASSWORD")
+        if not cls.MINIO_ACCESS_KEY or cls.MINIO_ACCESS_KEY in cls._INSECURE_DEFAULTS:
+            errors.append("MINIO_ACCESS_KEY")
+        if not cls.MINIO_SECRET_KEY or cls.MINIO_SECRET_KEY in cls._INSECURE_DEFAULTS:
+            errors.append("MINIO_SECRET_KEY")
+        if not cls.BOOTSTRAP_ADMIN_USER or not cls.BOOTSTRAP_ADMIN_PASSWORD or cls.BOOTSTRAP_ADMIN_PASSWORD in cls._INSECURE_DEFAULTS:
+            errors.append("BOOTSTRAP_ADMIN_USER/BOOTSTRAP_ADMIN_PASSWORD")
+
+        if errors:
+            raise RuntimeError(
+                f"Refusing to start in APP_ENV='{cls.APP_ENV}' with missing or insecure default credentials: {', '.join(errors)}"
+            )
