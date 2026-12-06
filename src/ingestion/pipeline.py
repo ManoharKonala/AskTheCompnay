@@ -138,7 +138,6 @@ class IngestionPipeline:
 
                 import tempfile
                 from minio import Minio
-                from config import Config
                 minio_client = Minio(
                     Config.MINIO_ENDPOINT,
                     access_key=Config.MINIO_ACCESS_KEY,
@@ -203,13 +202,13 @@ class IngestionPipeline:
             # Extract text contents for embedding generation
             texts = [c["text_content"] for c in chunks_data]
 
-            # Compute embeddings in a single pass
+            # Compute embeddings in configured batches
             embeddings_output = self.model.encode(
                 texts,
                 return_dense=True,
                 return_sparse=True,
                 return_colbert_vecs=False,
-                batch_size=1,
+                batch_size=Config.EMBEDDING_BATCH_SIZE,
                 max_length=512
             )
 

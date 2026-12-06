@@ -374,3 +374,44 @@ def test_f023_qdrant_failure_rolls_back_db_and_compensates(tmp_path, monkeypatch
         assert db.query(Document).first().is_active == 1
     finally:
         db.close()
+
+
+def test_f021_configurable_embedding_batch_size(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from config import Config
+    from src.db.models import Base
+    import src.ingestion.pipeline as pipe_mod
+
+    assert Config.EMBEDDING_BATCH_SIZE >= 16
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = TestingSession()
+
+    monkeypatch.setattr(Config, "EMBEDDING_BATCH_SIZE", 24)
+    monkeypatch.setattr(pipe_mod, "qdrant_client", MagicMock())
+    monkeypatch.setattr(pipe_mod, "lsh", None)
+    monkeypatch.setattr(pipe_mod, "redis_client", None)
+
+    pipeline = pipe_mod.IngestionPipeline.__new__(pipe_mod.IngestionPipeline)
+    pipeline.model = MagicMock()
+    pipeline.model.encode.return_value = {
+        "dense_vecs": [MagicMock(tolist=lambda: [0.1, 0.2])],
+        "lexical_weights": [{"alpha": 0.8}],
+    }
+    fake_parser = MagicMock()
+    fake_parser.parse.return_value = [
+        {"chunk_index": 0, "text_content": "batched chunk", "allowed_groups": ["HR"]}
+    ]
+    pipeline.parsers = {"confluence": fake_parser}
+
+    sample_file = tmp_path / "batch.md"
+    sample_file.write_text("x", encoding="utf-8")
+    try:
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+        assert pipeline.model.encode.call_args.kwargs["batch_size"] == 24
+    finally:
+        db.close()
