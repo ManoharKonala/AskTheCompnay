@@ -1,42 +1,70 @@
-import os
 import json
-import re
-import tempfile
-from typing import List, Dict, Any
-from presidio_analyzer import AnalyzerEngine
-from presidio_anonymizer import AnonymizerEngine
-from unstructured.partition.auto import partition
-from unstructured.chunking.title import chunk_by_title
 import logging
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+import spacy
+from presidio_analyzer import AnalyzerEngine
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_anonymizer import AnonymizerEngine
+from unstructured.chunking.title import chunk_by_title
+from unstructured.partition.auto import partition
 
 logger = logging.getLogger(__name__)
 
-# Initialize Presidio engines lazily or globally
-# For simplicity, we initialize them here globally, but in a production system
-# they could be part of a singleton pattern or dependency injection.
-try:
-    analyzer = AnalyzerEngine()
+DEFAULT_SPACY_MODEL = os.getenv("PRESIDIO_SPACY_MODEL", "en_core_web_sm")
+
+_analyzer: Optional[AnalyzerEngine] = None
+_anonymizer: Optional[AnonymizerEngine] = None
+_loaded_model: Optional[str] = None
+
+
+def init_presidio(
+    model_name: str = DEFAULT_SPACY_MODEL, force_reload: bool = False
+) -> Tuple[AnalyzerEngine, AnonymizerEngine]:
+    """Initialize Presidio AnalyzerEngine/AnonymizerEngine fail-closed using a baked-in spaCy model."""
+    global _analyzer, _anonymizer, _loaded_model
+    if not force_reload and _analyzer is not None and _anonymizer is not None and _loaded_model == model_name:
+        return _analyzer, _anonymizer
+
+    if not spacy.util.is_package(model_name):
+        raise RuntimeError(
+            f"Required spaCy model '{model_name}' is not installed; refusing to run without PII redaction."
+        )
+
+    provider = NlpEngineProvider(
+        nlp_configuration={
+            "nlp_engine_name": "spacy",
+            "models": [{"lang_code": "en", "model_name": model_name}],
+        }
+    )
+    nlp_engine = provider.create_engine()
+    analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
     anonymizer = AnonymizerEngine()
-except Exception as e:
-    logger.error(f"Failed to initialize Presidio: {e}")
-    analyzer = None
-    anonymizer = None
+
+    _analyzer = analyzer
+    _anonymizer = anonymizer
+    _loaded_model = model_name
+    return _analyzer, _anonymizer
+
 
 class BaseParser:
+    def __init__(self):
+        self.analyzer, self.anonymizer = init_presidio()
+
     def redact_pii(self, text: str) -> str:
-        if not text or not analyzer or not anonymizer:
+        if not text:
             return text
-        try:
-            results = analyzer.analyze(
-                text=text, 
-                entities=["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"], 
-                language='en'
-            )
-            anonymized = anonymizer.anonymize(text=text, analyzer_results=results)
-            return anonymized.text
-        except Exception as e:
-            logger.warning(f"PII Redaction failed: {e}")
-            return text
+        if self.analyzer is None or self.anonymizer is None:
+            raise RuntimeError("Presidio PII redaction engine is not initialized.")
+        results = self.analyzer.analyze(
+            text=text,
+            entities=["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"],
+            language="en",
+        )
+        anonymized = self.anonymizer.anonymize(text=text, analyzer_results=results)
+        return anonymized.text
 
     def parse(self, filepath: str) -> List[Dict[str, Any]]:
         raise NotImplementedError

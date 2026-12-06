@@ -1,5 +1,6 @@
 import os
-from src.ingestion.parsers import ConfluenceParser, SlackParser
+import pytest
+from src.ingestion.parsers import ConfluenceParser, SlackParser, BaseParser
 from src.auth.jwt import get_password_hash, verify_password, create_access_token, decode_access_token
 
 def test_confluence_parser(project_root):
@@ -55,3 +56,30 @@ def test_jwt_auth():
     decoded = decode_access_token(token)
     assert decoded.get("sub") == "john_doe", "Sub mismatch"
     assert decoded.get("groups") == ["HR"], "Groups mismatch"
+
+
+def test_presidio_redacts_pii_and_fails_closed(monkeypatch):
+    parser = BaseParser()
+    redacted = parser.redact_pii("Contact alice@example.com or 555-123-4567.")
+    assert "alice@example.com" not in redacted
+    assert "555-123-4567" not in redacted
+
+    # Redaction error must abort chunk (raise), never return raw PII
+    def _boom(*args, **kwargs):
+        raise RuntimeError("presidio crash")
+
+    monkeypatch.setattr(parser.analyzer, "analyze", _boom)
+    with pytest.raises(RuntimeError):
+        parser.redact_pii("SSN 123-45-6789")
+
+
+def test_presidio_refuses_start_when_model_missing(mocker):
+    from src.ingestion.parsers import init_presidio
+    from src.celery_app import init_worker_pipeline
+
+    with pytest.raises(RuntimeError):
+        init_presidio(model_name="nonexistent_spacy_model_xyz", force_reload=True)
+
+    mocker.patch("src.ingestion.pipeline.init_presidio", side_effect=RuntimeError("missing model"))
+    with pytest.raises(RuntimeError):
+        init_worker_pipeline()

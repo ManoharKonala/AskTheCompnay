@@ -52,17 +52,6 @@ def db_session(init_test_db):
         db.close()
 
 
-def pytest_configure(config):
-    # Prevent spaCy from attempting a 560MB en_core_web_lg download during Phase A
-    # test collection (removed once F-003 configures NlpEngineProvider explicitly).
-    import spacy.cli
-
-    def _disabled_download(*args, **kwargs):
-        raise OSError("spaCy auto-download disabled in tests")
-
-    spacy.cli.download = _disabled_download
-
-
 @pytest.fixture()
 def client(db_session, monkeypatch):
     from src.db.connection import get_db

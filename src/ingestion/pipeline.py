@@ -1,7 +1,5 @@
 import os
-import sys
 import hashlib
-from typing import List, Dict, Any
 from sqlalchemy.orm import Session
 from config import Config
 from FlagEmbedding import BGEM3FlagModel
@@ -9,7 +7,7 @@ from qdrant_client.http import models as rest
 
 from src.db.connection import SessionLocal, qdrant_client, COLLECTION_NAME, init_dbs
 from src.db.models import Document, DocumentChunk
-from src.ingestion.parsers import ConfluenceParser, SlackParser, ExcelCSVParser, PDFParser
+from src.ingestion.parsers import ConfluenceParser, SlackParser, ExcelCSVParser, PDFParser, init_presidio
 
 import logging
 from datasketch import MinHash, MinHashLSH
@@ -36,6 +34,8 @@ except Exception as e:
 
 class IngestionPipeline:
     def __init__(self):
+        # Fail closed before loading heavy embedding weights if Presidio PII redaction is broken
+        init_presidio()
         logger.info("Initializing BGE-M3 model...")
         # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
         # use_fp16=False is safer for CPU inference
