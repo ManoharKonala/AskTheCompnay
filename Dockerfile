@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.11.11-slim
 
 # System dependencies for building native extensions and OCR/PDF parsing
 RUN apt-get update && apt-get install -y --no-install-recommends \
