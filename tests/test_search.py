@@ -279,3 +279,34 @@ def test_f010_sparse_vector_aggregates_hash_collisions(monkeypatch):
     assert vec.indices == [7, 42]
     assert vec.values == [0.5, 0.8]
     assert len(vec.indices) == len(set(vec.indices))
+
+
+def test_f018_search_marks_unreranked_chunks_failed_closed(mocker):
+    from unittest.mock import MagicMock
+
+    mocker.patch("src.retrieval.search.FlagReranker", side_effect=RuntimeError("no reranker"))
+    mocker.patch("redis.Redis.from_url")
+    mock_qdrant = MagicMock()
+    point = MagicMock()
+    point.id = 1
+    point.payload = {
+        "text": "Policy body",
+        "filename": "policy.md",
+        "source_type": "confluence",
+        "allowed_groups": ["Public"],
+    }
+    mock_qdrant.query_points.return_value.points = [point]
+    mocker.patch("src.retrieval.search.qdrant_client", mock_qdrant)
+    mock_llm = mocker.patch("src.retrieval.llm.LLMService")
+    mock_llm.return_value.generate_hyde.return_value = "hyde"
+
+    mock_pipeline = MagicMock()
+    mock_pipeline.model.encode.return_value = {
+        "dense_vecs": [[0.1, 0.2]],
+        "lexical_weights": [{"policy": 0.5}],
+    }
+    service = SearchService(pipeline=mock_pipeline)
+    results = service.search("policy", ["Public"])
+    assert len(results) == 1
+    assert results[0]["reranked"] is False
+    assert results[0]["rerank_score"] is None

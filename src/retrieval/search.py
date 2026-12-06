@@ -245,27 +245,32 @@ class SearchService:
         if not retrieved_chunks:
             return []
             
-        # 4. Re-rank the retrieved chunks using BGE-Reranker if available
+        # 4. Re-rank the retrieved chunks using BGE-Reranker if available (fail closed if absent/broken)
+        reranked_ok = False
         if self.reranker:
             try:
                 pairs = [[query_text, chunk["text"]] for chunk in retrieved_chunks]
                 rerank_scores = self.reranker.compute_score(pairs)
-                
+
                 # If compute_score returns a single float instead of a list (for single pair), wrap it
                 if isinstance(rerank_scores, float):
                     rerank_scores = [rerank_scores]
-                    
+
                 # Add rerank scores to chunks and sort
                 for idx, score in enumerate(rerank_scores):
                     retrieved_chunks[idx]["rerank_score"] = float(score)
-                    
+                    retrieved_chunks[idx]["reranked"] = True
+
                 # Sort chunks by rerank score descending
-                retrieved_chunks.sort(key=lambda x: x.get("rerank_score", 0.0), reverse=True)
+                retrieved_chunks.sort(key=lambda x: x.get("rerank_score", -100.0), reverse=True)
+                reranked_ok = True
             except Exception as e:
-                logger.warning(f"Reranking computation failed: {e}")
-        else:
-            for idx, chunk in enumerate(retrieved_chunks):
-                chunk["rerank_score"] = float(1.0 - (idx * 0.1))
+                logger.warning(f"Reranking computation failed; failing confidence gate closed: {e}")
+
+        if not reranked_ok:
+            for chunk in retrieved_chunks:
+                chunk["rerank_score"] = None
+                chunk["reranked"] = False
         
         # Return the top-K chunks
         return retrieved_chunks[:limit]
