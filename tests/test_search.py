@@ -310,3 +310,67 @@ def test_f018_search_marks_unreranked_chunks_failed_closed(mocker):
     assert len(results) == 1
     assert results[0]["reranked"] is False
     assert results[0]["rerank_score"] is None
+
+
+def test_f023_qdrant_failure_rolls_back_db_and_compensates(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    import pytest
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.db.models import Base, Document, DocumentChunk
+    import src.ingestion.pipeline as pipe_mod
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = TestingSession()
+
+    ingest_qdrant = MagicMock()
+    monkeypatch.setattr(pipe_mod, "qdrant_client", ingest_qdrant)
+    monkeypatch.setattr(pipe_mod, "lsh", None)
+    monkeypatch.setattr(pipe_mod, "redis_client", None)
+
+    pipeline = pipe_mod.IngestionPipeline.__new__(pipe_mod.IngestionPipeline)
+    pipeline.model = MagicMock()
+    pipeline.model.encode.return_value = {
+        "dense_vecs": [MagicMock(tolist=lambda: [0.1, 0.2])],
+        "lexical_weights": [{"alpha": 0.8}],
+    }
+    fake_parser = MagicMock()
+    pipeline.parsers = {"confluence": fake_parser}
+
+    sample_file = tmp_path / "handbook.md"
+    sample_file.write_text("v1", encoding="utf-8")
+
+    try:
+        # First ingestion succeeds -> v1 active
+        fake_parser.parse.return_value = [
+            {"chunk_index": 0, "text_content": "v1 body", "allowed_groups": ["HR"]}
+        ]
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+
+        # Second ingestion fails during Qdrant upsert -> Postgres rolls back cleanly
+        ingest_qdrant.upsert.side_effect = RuntimeError("qdrant connection lost")
+        fake_parser.parse.return_value = [
+            {"chunk_index": 0, "text_content": "v2 body", "allowed_groups": ["HR"]}
+        ]
+        with pytest.raises(RuntimeError, match="qdrant connection lost"):
+            pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+
+        docs = db.query(Document).all()
+        assert len(docs) == 1
+        assert docs[0].version == 1
+        assert docs[0].is_active == 1
+        assert db.query(DocumentChunk).count() == 1
+
+        # If set_payload fails after upsert succeeded -> compensation delete runs & Postgres rolls back
+        ingest_qdrant.upsert.side_effect = None
+        ingest_qdrant.set_payload.side_effect = RuntimeError("qdrant tombstone failed")
+        with pytest.raises(RuntimeError, match="qdrant tombstone failed"):
+            pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+
+        assert ingest_qdrant.delete.called
+        assert db.query(Document).count() == 1
+        assert db.query(Document).first().is_active == 1
+    finally:
+        db.close()

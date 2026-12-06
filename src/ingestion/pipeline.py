@@ -216,7 +216,7 @@ class IngestionPipeline:
             dense_vecs = embeddings_output['dense_vecs']
             sparse_vecs = embeddings_output['lexical_weights']
 
-            # 1. Save Document metadata in PostgreSQL (Versioning)
+            # 1. Stage Document & Chunks in a single transaction until Qdrant succeeds
             latest_doc = db.query(Document).filter(
                 Document.filename == filename,
                 Document.source_type == source_type,
@@ -227,13 +227,18 @@ class IngestionPipeline:
                 Document.is_active == 1,
             ).all()
             prior_active_ids = [d.id for d in prior_active_docs]
+            prior_lsh_keys = [
+                old_key
+                for old_doc in prior_active_docs
+                for old_chunk in getattr(old_doc, "chunks", [])
+                for old_key in (
+                    f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
+                    f"{filename}_{old_chunk.chunk_index}",
+                )
+            ]
 
             new_version = (latest_doc.version + 1) if latest_doc else 1
-            for old_doc in prior_active_docs:
-                old_doc.is_active = 0
-            if prior_active_docs:
-                db.commit()
-
+            upserted_to_qdrant = False
             doc = Document(
                 filename=filename,
                 source_type=source_type,
@@ -241,92 +246,107 @@ class IngestionPipeline:
                 version=new_version,
                 is_active=1
             )
-            db.add(doc)
-            db.commit()
-            db.refresh(doc)
+            try:
+                for old_doc in prior_active_docs:
+                    old_doc.is_active = 0
+                db.add(doc)
+                db.flush()
 
-            # 2. Save Chunks in PostgreSQL & Qdrant
-            points = []
-            for idx, chunk_data in enumerate(chunks_data):
-                # Save chunk to Postgres to get a unique ID
-                db_chunk = DocumentChunk(
-                    document_id=doc.id,
-                    chunk_index=chunk_data["chunk_index"],
-                    text_content=chunk_data["text_content"],
-                    allowed_groups=chunk_data["allowed_groups"]
-                )
-                db.add(db_chunk)
-                db.flush() # Batch DB insert instead of commit
+                # 2. Save Chunks in PostgreSQL & prepare Qdrant points
+                points = []
+                for idx, chunk_data in enumerate(chunks_data):
+                    db_chunk = DocumentChunk(
+                        document_id=doc.id,
+                        chunk_index=chunk_data["chunk_index"],
+                        text_content=chunk_data["text_content"],
+                        allowed_groups=chunk_data["allowed_groups"]
+                    )
+                    db.add(db_chunk)
+                    db.flush() # Populate chunk ID within uncommitted transaction
 
-                # Prepare Qdrant sparse vector
-                qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
-
-                # Prepare Qdrant point
-                point = rest.PointStruct(
-                    id=db_chunk.id,
-                    vector={
-                        "": dense_vecs[idx].tolist(),  # Default dense vector
-                        "text-sparse": qdrant_sparse  # Sparse vector
-                    },
-                    payload={
-                        "chunk_id": db_chunk.id,
-                        "document_id": doc.id,
-                        "filename": filename,
-                        "source_type": source_type,
-                        "is_active": True,
-                        "text": chunk_data["text_content"],
-                        "allowed_groups": chunk_data["allowed_groups"]
-                    }
-                )
-                points.append(point)
-
-            # Upsert points into Qdrant
-            if points:
-                qdrant_client.upsert(
-                    collection_name=COLLECTION_NAME,
-                    points=points
-                )
-                logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
-
-            # Tombstone prior Qdrant chunks and evict stale semantic cache entries
-            if prior_active_ids:
-                qdrant_client.set_payload(
-                    collection_name=COLLECTION_NAME,
-                    payload={"is_active": False},
-                    points=rest.FilterSelector(
-                        filter=rest.Filter(
-                            must=[
-                                rest.FieldCondition(
-                                    key="document_id",
-                                    match=rest.MatchAny(any=prior_active_ids),
-                                )
-                            ]
+                    qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
+                    points.append(
+                        rest.PointStruct(
+                            id=db_chunk.id,
+                            vector={
+                                "": dense_vecs[idx].tolist(),
+                                "text-sparse": qdrant_sparse
+                            },
+                            payload={
+                                "chunk_id": db_chunk.id,
+                                "document_id": doc.id,
+                                "filename": filename,
+                                "source_type": source_type,
+                                "is_active": True,
+                                "text": chunk_data["text_content"],
+                                "allowed_groups": chunk_data["allowed_groups"]
+                            }
                         )
-                    ),
-                )
-                if redis_client:
-                    try:
-                        cache_keys = list(redis_client.scan_iter("cache:*"))
-                        if cache_keys:
-                            redis_client.delete(*cache_keys)
-                    except Exception as cache_err:
-                        logger.warning(f"Failed to evict semantic cache on document update: {cache_err}")
+                    )
 
-            db.commit() # Single commit for all chunks
+                # Upsert points into Qdrant before committing Postgres
+                if points:
+                    qdrant_client.upsert(
+                        collection_name=COLLECTION_NAME,
+                        points=points
+                    )
+                    upserted_to_qdrant = True
+                    logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
+
+                # Tombstone prior Qdrant chunks and evict stale semantic cache entries
+                if prior_active_ids:
+                    qdrant_client.set_payload(
+                        collection_name=COLLECTION_NAME,
+                        payload={"is_active": False},
+                        points=rest.FilterSelector(
+                            filter=rest.Filter(
+                                must=[
+                                    rest.FieldCondition(
+                                        key="document_id",
+                                        match=rest.MatchAny(any=prior_active_ids),
+                                    )
+                                ]
+                            )
+                        ),
+                    )
+                    if redis_client:
+                        try:
+                            cache_keys = list(redis_client.scan_iter("cache:*"))
+                            if cache_keys:
+                                redis_client.delete(*cache_keys)
+                        except Exception as cache_err:
+                            logger.warning(f"Failed to evict semantic cache on document update: {cache_err}")
+
+                db.commit() # Single atomic commit after Qdrant writes succeed
+            except Exception:
+                db.rollback()
+                if upserted_to_qdrant and doc.id is not None:
+                    try:
+                        qdrant_client.delete(
+                            collection_name=COLLECTION_NAME,
+                            points_selector=rest.FilterSelector(
+                                filter=rest.Filter(
+                                    must=[
+                                        rest.FieldCondition(
+                                            key="document_id",
+                                            match=rest.MatchValue(value=doc.id),
+                                        )
+                                    ]
+                                )
+                            ),
+                        )
+                    except Exception as comp_err:
+                        logger.error(f"Compensation delete in Qdrant failed for doc {doc.id}: {comp_err}")
+                raise
 
             if lsh:
                 # Evict prior version LSH keys and insert current active version keys
-                for old_doc in prior_active_docs:
-                    for old_chunk in getattr(old_doc, "chunks", []):
-                        for old_key in (
-                            f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
-                            f"{filename}_{old_chunk.chunk_index}",
-                        ):
-                            try:
-                                if old_key in lsh:
-                                    lsh.remove(old_key)
-                            except Exception as lsh_err:
-                                logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
+                for old_key in prior_lsh_keys:
+                    try:
+                        if old_key in lsh:
+                            lsh.remove(old_key)
+                    except Exception as lsh_err:
+                        logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
                 for chunk, m in pending_lsh:
                     lsh_key = f"{source_type}:{filename}:v{new_version}:{chunk['chunk_index']}"
                     try:
