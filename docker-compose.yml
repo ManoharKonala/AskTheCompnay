@@ -160,6 +160,9 @@ services:
       - OLLAMA_HOST=http://ollama:11434
       - AUTH_MODE=${AUTH_MODE:-local}
       - INFERENCE_BACKEND=${INFERENCE_BACKEND:-ollama}
+      - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse:3000}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy

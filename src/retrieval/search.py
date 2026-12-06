@@ -8,6 +8,18 @@ except ImportError:
 from qdrant_client.http import models as rest
 import redis
 
+try:
+    from langfuse.decorators import observe, langfuse_context
+except ImportError:
+    def observe(*args, **kwargs):
+        def decorator(func):
+            return func
+        return decorator
+    class _DummyLangfuseContext:
+        def update_current_observation(self, *args, **kwargs):
+            pass
+    langfuse_context = _DummyLangfuseContext()
+
 from config import Config
 from src.db.connection import qdrant_client, COLLECTION_NAME
 from src.ingestion.pipeline import IngestionPipeline
@@ -160,7 +172,11 @@ class SearchService:
         except Exception as e:
             logger.error(f"Failed to write to cache: {e}")
 
+    @observe(as_type="span")
     def search(self, query_text: str, user_groups: List[str], limit: int = 5) -> List[Dict[str, Any]]:
+        langfuse_context.update_current_observation(
+            input={"query": query_text, "user_groups": user_groups, "limit": limit}
+        )
         # HyDE: Generate hypothetical answer
         # Use injected LLMService; lazy-init as fallback
         if self._llm_service is None:

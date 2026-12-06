@@ -57,6 +57,11 @@ from src.retrieval.search import SearchService
 from src.retrieval.llm import LLMService, LLMServiceError
 from src.celery_app import ingest_file_task
 
+try:
+    import structlog
+except ImportError:
+    structlog = None
+
 # ==========================================
 # Logging Configuration
 # ==========================================
@@ -64,7 +69,22 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s"
 )
-logger = logging.getLogger("askthecompany.api")
+if structlog is not None:
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.add_log_level,
+            structlog.stdlib.add_logger_name,
+            structlog.stdlib.PositionalArgumentsFormatter(),
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.JSONRenderer(),
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+    logger = structlog.get_logger("askthecompany.api")
+else:
+    logger = logging.getLogger("askthecompany.api")
 
 # ==========================================
 # Rate Limiter
@@ -144,13 +164,28 @@ app.add_middleware(
 async def add_correlation_id_and_timing(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
     start_time = time.perf_counter()
-    
-    response: Response = await call_next(request)
-    
-    process_time = time.perf_counter() - start_time
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Process-Time-Ms"] = f"{process_time * 1000:.2f}"
-    return response
+    if structlog is not None:
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+        )
+    try:
+        response: Response = await call_next(request)
+        process_time = time.perf_counter() - start_time
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Process-Time-Ms"] = f"{process_time * 1000:.2f}"
+        if structlog is not None:
+            logger.info(
+                "http_request",
+                status_code=response.status_code,
+                duration_ms=round(process_time * 1000, 2),
+            )
+        return response
+    finally:
+        if structlog is not None:
+            structlog.contextvars.clear_contextvars()
 
 # Instrument FastAPI with Prometheus if available
 if Instrumentator:

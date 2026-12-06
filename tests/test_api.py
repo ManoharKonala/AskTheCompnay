@@ -582,3 +582,21 @@ def test_f022_health_live_and_ready_status_codes(client, monkeypatch):
     assert degraded.json()["qdrant"] is False
     assert degraded.json()["status"] == "degraded"
     assert client.get("/health").status_code == 503
+
+
+def test_f024_prometheus_target_and_request_id_logging(client, project_root, caplog):
+    import os
+    import yaml
+
+    prom_path = os.path.join(project_root, "prometheus.yml")
+    with open(prom_path, "r", encoding="utf-8") as f:
+        prom_cfg = yaml.safe_load(f)
+    targets = prom_cfg["scrape_configs"][0]["static_configs"][0]["targets"]
+    assert "api:8000" in targets
+    assert "host.docker.internal:8000" not in targets
+
+    caplog.set_level("INFO")
+    res = client.get("/health/live", headers={"X-Request-ID": "trace-abc-123"})
+    assert res.status_code == 200
+    assert res.headers.get("X-Request-ID") == "trace-abc-123"
+    assert any("trace-abc-123" in rec.getMessage() for rec in caplog.records)
