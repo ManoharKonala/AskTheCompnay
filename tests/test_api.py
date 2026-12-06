@@ -548,3 +548,37 @@ def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch
     assert res.status_code == 200
     assert "opened" in opened_closed
     assert "closed" in opened_closed
+
+
+def test_f022_health_live_and_ready_status_codes(client, monkeypatch):
+    import src.db.connection as db_conn
+
+    # Liveness probe always returns 200
+    live = client.get("/health/live")
+    assert live.status_code == 200
+    assert live.json()["status"] == "alive"
+
+    # Mock all deps up -> /health/ready and /health return 200
+    mock_redis = MagicMock()
+    mock_redis.ping.return_value = True
+    monkeypatch.setattr("redis.Redis.from_url", lambda *a, **kw: mock_redis)
+    monkeypatch.setattr(db_conn, "qdrant_client", MagicMock())
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status.return_value = None
+    monkeypatch.setattr("requests.get", lambda *a, **kw: ok_resp)
+
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ready"
+    assert client.get("/health").status_code == 200
+
+    # If Qdrant fails -> /health/ready and /health return 503
+    broken_qdrant = MagicMock()
+    broken_qdrant.get_collections.side_effect = RuntimeError("qdrant down")
+    monkeypatch.setattr(db_conn, "qdrant_client", broken_qdrant)
+
+    degraded = client.get("/health/ready")
+    assert degraded.status_code == 503
+    assert degraded.json()["qdrant"] is False
+    assert degraded.json()["status"] == "degraded"
+    assert client.get("/health").status_code == 503

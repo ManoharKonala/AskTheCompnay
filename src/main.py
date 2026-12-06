@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 
 from fastapi import FastAPI, Depends, HTTPException, status, Query, Request, UploadFile, File, Form, Response
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from starlette.concurrency import run_in_threadpool
@@ -104,6 +105,7 @@ async def lifespan(app: FastAPI):
     Config.validate_runtime_secrets()
     logger.info("Initializing database schemas and vector collections...")
     init_dbs()
+    ensure_minio_bucket()
     seed_bootstrap_admin()
     logger.info("Application startup complete.")
     yield
@@ -169,6 +171,14 @@ if Minio:
             secret_key=Config.MINIO_SECRET_KEY,
             secure=Config.MINIO_SECURE
         )
+    except Exception as e:
+        logger.warning(f"MinIO client setup notice: {e}")
+
+
+def ensure_minio_bucket() -> None:
+    if not minio_client:
+        return
+    try:
         if not minio_client.bucket_exists("documents"):
             minio_client.make_bucket("documents")
     except Exception as e:
@@ -429,17 +439,17 @@ def update_user_groups(
 # ==========================================
 # Health & Diagnostic Routes
 # ==========================================
-@app.get("/health", status_code=status.HTTP_200_OK, tags=["Monitoring"])
-def health_check(db: Session = Depends(get_db)):
-    health_status = {
+def _check_readiness(db: Session) -> Dict[str, Any]:
+    health_status: Dict[str, Any] = {
+        "status": "degraded",
         "postgres": False,
         "qdrant": False,
         "redis": False,
+        "llm": False,
         "inference_backend": Config.INFERENCE_BACKEND,
-        "auth_mode": Config.AUTH_MODE
+        "auth_mode": Config.AUTH_MODE,
     }
-    
-    # Check Postgres
+
     try:
         from sqlalchemy import text
         db.execute(text("SELECT 1"))
@@ -447,23 +457,53 @@ def health_check(db: Session = Depends(get_db)):
     except Exception as e:
         logger.warning(f"Postgres health check failed: {e}")
 
-    # Check Qdrant
     try:
-        from src.db.connection import qdrant_client
-        qdrant_client.get_collections()
+        db_connection.qdrant_client.get_collections()
         health_status["qdrant"] = True
     except Exception as e:
         logger.warning(f"Qdrant health check failed: {e}")
-        
-    # Check Redis
+
     try:
-        from src.retrieval.search import redis_client, redis_connected
-        if redis_connected and redis_client.ping():
+        import redis
+        r = redis.Redis.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        if r.ping():
             health_status["redis"] = True
     except Exception as e:
         logger.warning(f"Redis health check failed: {e}")
-        
+
+    try:
+        import requests
+        if Config.INFERENCE_BACKEND == "vllm":
+            llm_url = f"{Config.VLLM_API_URL.rstrip('/')}/models"
+        else:
+            llm_url = f"{Config.OLLAMA_HOST.rstrip('/')}/api/tags"
+        resp = requests.get(llm_url, timeout=2)
+        resp.raise_for_status()
+        health_status["llm"] = True
+    except Exception as e:
+        logger.warning(f"LLM backend health check failed: {e}")
+
+    all_ready = (
+        health_status["postgres"]
+        and health_status["qdrant"]
+        and health_status["redis"]
+        and health_status["llm"]
+    )
+    health_status["status"] = "ready" if all_ready else "degraded"
     return health_status
+
+
+@app.get("/health/live", status_code=status.HTTP_200_OK, tags=["Monitoring"])
+def health_liveness():
+    return {"status": "alive"}
+
+
+@app.get("/health/ready", tags=["Monitoring"])
+@app.get("/health", tags=["Monitoring"])
+def health_readiness(db: Session = Depends(get_db)):
+    health_status = _check_readiness(db)
+    code = status.HTTP_200_OK if health_status["status"] == "ready" else status.HTTP_503_SERVICE_UNAVAILABLE
+    return JSONResponse(status_code=code, content=health_status)
 
 # ==========================================
 # Ingestion Endpoints (Async & Non-blocking)
@@ -565,6 +605,8 @@ async def upload_and_ingest(
 
         def _upload_to_minio():
             if minio_client:
+                if not minio_client.bucket_exists("documents"):
+                    minio_client.make_bucket("documents")
                 minio_client.fput_object("documents", object_name, temp_filepath)
 
         await run_in_threadpool(_upload_to_minio)
