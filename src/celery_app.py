@@ -1,7 +1,8 @@
-import os
+from typing import List, Optional
 from celery import Celery
 from celery.signals import worker_init
 from config import Config
+from src.ingestion.parsers import validate_allowed_groups
 import logging
 
 logger = logging.getLogger(__name__)
@@ -44,8 +45,14 @@ def init_worker_pipeline(**kwargs):
     retry_backoff_max=60,
     retry_jitter=True,
 )
-def ingest_file_task(self, filepath: str, source_type: str):
+def ingest_file_task(
+    self,
+    filepath: str,
+    source_type: str,
+    allowed_groups: Optional[List[str]] = None,
+):
     global _pipeline
+    validated_groups = validate_allowed_groups(allowed_groups)
     logger.info(f"Starting async ingestion for {filepath} (attempt {self.request.retries + 1}/{self.max_retries + 1})")
     from src.db.connection import SessionLocal
     from src.db.models import FailedIngestion
@@ -57,7 +64,7 @@ def ingest_file_task(self, filepath: str, source_type: str):
     
     db = SessionLocal()
     try:
-        _pipeline.ingest_file(db, filepath, source_type)
+        _pipeline.ingest_file(db, filepath, source_type, allowed_groups=validated_groups)
         return {"status": "success", "filepath": filepath, "retries": self.request.retries}
     except Exception as exc:
         logger.error(f"Error during ingestion of {filepath} (retry {self.request.retries}/{self.max_retries}): {exc}")
@@ -67,6 +74,7 @@ def ingest_file_task(self, filepath: str, source_type: str):
                 failed_record = FailedIngestion(
                     filepath=filepath,
                     source_type=source_type,
+                    allowed_groups=validated_groups,
                     error_message=str(exc),
                     retry_count=self.request.retries,
                     status="FAILED"

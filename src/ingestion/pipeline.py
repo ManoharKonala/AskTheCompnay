@@ -1,17 +1,39 @@
 import os
 import hashlib
-from sqlalchemy.orm import Session
-from config import Config
+import logging
+from typing import Dict, List, Optional
+
+import redis
+from datasketch import MinHash, MinHashLSH
 from FlagEmbedding import BGEM3FlagModel
 from qdrant_client.http import models as rest
+from sqlalchemy.orm import Session
 
+from config import Config
 from src.db.connection import SessionLocal, qdrant_client, COLLECTION_NAME, init_dbs
 from src.db.models import Document, DocumentChunk
-from src.ingestion.parsers import ConfluenceParser, SlackParser, ExcelCSVParser, PDFParser, init_presidio
+from src.ingestion.parsers import (
+    ConfluenceParser,
+    ExcelCSVParser,
+    PDFParser,
+    SlackParser,
+    init_presidio,
+    validate_allowed_groups,
+)
 
-import logging
-from datasketch import MinHash, MinHashLSH
-import redis
+SEED_FILE_ACLS: Dict[str, List[str]] = {
+    "sample_policy.md": ["HR", "Management"],
+    "employee_salary_bands.csv": ["HR", "Management", "Finance"],
+    "employee_handbook.pdf": ["Public"],
+    "slack_export.json": ["Public"],
+}
+
+SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
+    "confluence": ["HR", "Management"],
+    "excel": ["HR", "Management", "Finance"],
+    "pdf": ["Public"],
+    "slack": ["Public"],
+}
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +91,14 @@ class IngestionPipeline:
             return rest.SparseVector(indices=list(indices), values=list(values))
         return rest.SparseVector(indices=[], values=[])
 
-    def ingest_file(self, db: Session, filepath: str, source_type: str):
+    def ingest_file(
+        self,
+        db: Session,
+        filepath: str,
+        source_type: str,
+        allowed_groups: Optional[List[str]] = None,
+    ):
+        validated_groups = validate_allowed_groups(allowed_groups)
         is_temp = False
         actual_filepath = filepath
         filename = os.path.basename(filepath)
@@ -106,7 +135,7 @@ class IngestionPipeline:
             return
             
         try:
-            chunks_data = parser.parse(actual_filepath)
+            chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
         except Exception as e:
             logger.error(f"Failed to parse {filename}: {e}")
             if is_temp:
@@ -261,7 +290,8 @@ class IngestionPipeline:
                         # Skip temporary files
                         if file.startswith("~$") or file.startswith("temp_"):
                             continue
-                        self.ingest_file(db, filepath, source_type)
+                        seed_groups = SEED_FILE_ACLS.get(file, SEED_SOURCE_DEFAULT_ACLS[source_type])
+                        self.ingest_file(db, filepath, source_type, allowed_groups=seed_groups)
         finally:
             db.close()
 

@@ -116,6 +116,7 @@ def test_dlq_endpoints(client, db_session, mock_celery):
     failed_task = FailedIngestion(
         filepath="minio://documents/bad.pdf",
         source_type="pdf",
+        allowed_groups=["Public"],
         error_message="Corrupted header",
         retry_count=3,
         status="FAILED",
@@ -142,7 +143,12 @@ def test_upload_file_endpoint(client, mock_celery):
     admin_headers = _bootstrap_admin_headers(client)
 
     files = {"file": ("test_doc.md", b"# Sample Confluence Content", "text/markdown")}
-    res = client.post("/ingest/file", headers=admin_headers, files=files)
+    res = client.post(
+        "/ingest/file",
+        headers=admin_headers,
+        files=files,
+        data={"allowed_groups": "Public"},
+    )
     assert res.status_code == 200
     assert res.json()["status"] == "success"
     assert mock_celery.called
@@ -344,7 +350,12 @@ def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(clie
     db_session.commit()
     ing_token = client.post("/auth/token", data={"username": "public_user", "password": "pw"}).json()["access_token"]
 
-    res_ok = client.post("/ingest/file", headers={"Authorization": f"Bearer {ing_token}"}, files=files)
+    res_ok = client.post(
+        "/ingest/file",
+        headers={"Authorization": f"Bearer {ing_token}"},
+        files=files,
+        data={"allowed_groups": "Engineering"},
+    )
     assert res_ok.status_code == 200
     dispatched_uri = mock_celery.call_args[0][0]
     assert ".." not in dispatched_uri
@@ -353,6 +364,37 @@ def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(clie
     monkeypatch.setattr(Config, "MAX_UPLOAD_BYTES", 10)
     big_files = {"file": ("big.md", b"0123456789abcdef", "text/markdown")}
     res_big = client.post(
-        "/ingest/file", headers={"Authorization": f"Bearer {ing_token}"}, files=big_files
+        "/ingest/file",
+        headers={"Authorization": f"Bearer {ing_token}"},
+        files=big_files,
+        data={"allowed_groups": "Engineering"},
     )
     assert res_big.status_code == 413
+
+
+def test_f005_upload_requires_valid_explicit_allowed_groups(client, mock_celery):
+    admin_headers = _bootstrap_admin_headers(client)
+    files = {"file": ("salary_sheet.md", b"# Compensation", "text/markdown")}
+
+    # Missing allowed_groups -> 400
+    assert client.post("/ingest/file", headers=admin_headers, files=files).status_code == 400
+    # Empty allowed_groups -> 400
+    assert (
+        client.post(
+            "/ingest/file", headers=admin_headers, files=files, data={"allowed_groups": " , "}
+        ).status_code
+        == 400
+    )
+    # Unknown group -> 400
+    assert (
+        client.post(
+            "/ingest/file", headers=admin_headers, files=files, data={"allowed_groups": "BogusGroup"}
+        ).status_code
+        == 400
+    )
+    # Explicit valid group -> 200 and forwarded to Celery
+    res_ok = client.post(
+        "/ingest/file", headers=admin_headers, files=files, data={"allowed_groups": "HR,Management"}
+    )
+    assert res_ok.status_code == 200
+    assert mock_celery.call_args[0][2] == ["HR", "Management"]

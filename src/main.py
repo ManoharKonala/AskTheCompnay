@@ -8,7 +8,7 @@ from functools import lru_cache
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 
-from fastapi import FastAPI, Depends, HTTPException, status, Query, Request, UploadFile, File, Response
+from fastapi import FastAPI, Depends, HTTPException, status, Query, Request, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from starlette.concurrency import run_in_threadpool
@@ -50,7 +50,8 @@ from src.db.connection import get_db, init_dbs
 from src.db.models import User, AuditLog, FailedIngestion
 from src.auth.jwt import get_password_hash, verify_password, create_access_token, decode_access_token
 from src.auth.oidc import verify_oidc_token
-from src.ingestion.pipeline import IngestionPipeline
+from src.ingestion.parsers import validate_allowed_groups
+from src.ingestion.pipeline import IngestionPipeline, SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
 from src.retrieval.search import SearchService
 from src.retrieval.llm import LLMService
 from src.celery_app import ingest_file_task
@@ -335,10 +336,14 @@ def update_user_groups(
     current_user: dict = Depends(get_current_user_payload)
 ):
     _require_admin(current_user)
+    try:
+        validated_groups = validate_allowed_groups(group_data.groups)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     user = db.query(User).filter(User.username == username).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    user.groups = group_data.groups
+    user.groups = validated_groups
     db.commit()
     return {"message": f"Updated groups for {username}", "groups": user.groups}
 
@@ -418,7 +423,8 @@ async def trigger_ingestion(user_payload: Dict[str, Any] = Depends(get_current_u
                         except Exception as e:
                             logger.warning(f"Failed to upload {file} to MinIO: {e}")
                         
-                    task = ingest_file_task.delay(filepath, source_type)
+                    seed_groups = SEED_FILE_ACLS.get(file, SEED_SOURCE_DEFAULT_ACLS[source_type])
+                    task = ingest_file_task.delay(filepath, source_type, seed_groups)
                     task_ids.append(task.id)
                     
         return {"status": "success", "message": f"Dispatched {len(task_ids)} ingestion tasks to Celery.", "tasks": task_ids}
@@ -430,12 +436,23 @@ async def trigger_ingestion(user_payload: Dict[str, Any] = Depends(get_current_u
 
 @app.post("/ingest/file", status_code=status.HTTP_200_OK, tags=["Ingestion"])
 async def upload_and_ingest(
-    file: UploadFile = File(...), 
+    request: Request,
+    file: UploadFile = File(...),
+    allowed_groups: Optional[str] = Form(None),
     user_payload: Dict[str, Any] = Depends(get_current_user_payload)
 ):
     _require_ingestor(user_payload)
     temp_filepath = None
     try:
+        form_data = await request.form()
+        raw_groups = [v for v in form_data.getlist("allowed_groups") if isinstance(v, str)]
+        if not raw_groups and allowed_groups is not None:
+            raw_groups = [allowed_groups]
+        try:
+            validated_groups = validate_allowed_groups(raw_groups)
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
         safe_filename = _sanitize_filename(file.filename)
         ext = os.path.splitext(safe_filename)[1].lower()
         source_mapping = {
@@ -473,10 +490,17 @@ async def upload_and_ingest(
 
         await run_in_threadpool(_upload_to_minio)
             
-        # Dispatch Celery task with MinIO object URI
-        task = ingest_file_task.delay(f"minio://documents/{object_name}", source_type)
+        # Dispatch Celery task with MinIO object URI and explicit ACLs
+        task = ingest_file_task.delay(
+            f"minio://documents/{object_name}", source_type, validated_groups
+        )
         
-        return {"status": "success", "message": "File uploaded and ingestion task dispatched.", "task": task.id}
+        return {
+            "status": "success",
+            "message": "File uploaded and ingestion task dispatched.",
+            "task": task.id,
+            "allowed_groups": validated_groups,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -650,9 +674,17 @@ def retry_dlq_record(
     record = db.query(FailedIngestion).filter(FailedIngestion.id == dlq_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="DLQ record not found")
-        
+
+    try:
+        validated_groups = validate_allowed_groups(record.allowed_groups)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"DLQ record lacks valid allowed_groups: {e}",
+        )
+
     # Re-dispatch Celery task
-    task = ingest_file_task.delay(record.filepath, record.source_type)
+    task = ingest_file_task.delay(record.filepath, record.source_type, validated_groups)
     record.status = "RETRIED"
     db.commit()
     

@@ -12,6 +12,14 @@ class Config:
     BOOTSTRAP_ADMIN_USER = os.getenv("BOOTSTRAP_ADMIN_USER", "")
     BOOTSTRAP_ADMIN_PASSWORD = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
     MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25")) * 1024 * 1024
+    KNOWN_ACL_GROUPS = tuple(
+        g.strip()
+        for g in os.getenv(
+            "ALLOWED_ACL_GROUPS",
+            "Public,HR,Management,Engineering,Finance,admin",
+        ).split(",")
+        if g.strip()
+    )
 
     QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
     QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))

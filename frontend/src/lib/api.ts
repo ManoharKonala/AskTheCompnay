@@ -110,9 +110,13 @@ export async function triggerSeedIngest(token: string) {
   return res.json();
 }
 
-export async function uploadAndIngest(file: File, token: string) {
+export async function uploadAndIngest(file: File, allowedGroups: string[], token: string) {
+  if (!allowedGroups || allowedGroups.length === 0) {
+    throw new Error("At least one ACL group must be selected.");
+  }
   const formData = new FormData();
   formData.append("file", file);
+  formData.append("allowed_groups", allowedGroups.join(","));
 
   const res = await fetch(`${API_URL}/ingest/file`, {
     method: "POST",

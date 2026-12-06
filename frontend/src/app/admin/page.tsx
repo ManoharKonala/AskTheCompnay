@@ -20,6 +20,14 @@ export default function AdminPage() {
 
   // File upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
+  const knownGroups = ["Public", "HR", "Management", "Engineering", "Finance", "admin"];
+
+  const toggleGroup = (group: string) => {
+    setSelectedGroups((prev) =>
+      prev.includes(group) ? prev.filter((g) => g !== group) : [...prev, group]
+    );
+  };
 
   // DLQ state
   const [dlqRecords, setDlqRecords] = useState<DLQRecord[]>([]);
@@ -90,13 +98,18 @@ export default function AdminPage() {
       setMessage({ type: "error", text: "Please choose a file to upload." });
       return;
     }
+    if (selectedGroups.length === 0) {
+      setMessage({ type: "error", text: "Please select at least one allowed ACL group." });
+      return;
+    }
 
     setLoading(true);
     setMessage(null);
     try {
-      const res = await uploadAndIngest(selectedFile, token);
-      setMessage({ type: "success", text: `Uploaded ${selectedFile.name}. Celery task: ${res.task}` });
+      const res = await uploadAndIngest(selectedFile, selectedGroups, token);
+      setMessage({ type: "success", text: `Uploaded ${selectedFile.name} (${selectedGroups.join(", ")}). Celery task: ${res.task}` });
       setSelectedFile(null);
+      setSelectedGroups([]);
     } catch (err: any) {
       setMessage({ type: "error", text: err.message || "Upload failed." });
     } finally {
@@ -204,9 +217,37 @@ export default function AdminPage() {
                 onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
                 className="w-full text-xs text-slate-400 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
               />
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-300 mb-1.5">
+                  Allowed ACL Groups (required, no default)
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {knownGroups.map((grp) => {
+                    const checked = selectedGroups.includes(grp);
+                    return (
+                      <label
+                        key={grp}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-mono cursor-pointer border transition ${
+                          checked
+                            ? "bg-blue-600/30 border-blue-500 text-blue-200"
+                            : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleGroup(grp)}
+                          className="sr-only"
+                        />
+                        {grp}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
               <button
                 type="submit"
-                disabled={loading || !selectedFile}
+                disabled={loading || !selectedFile || selectedGroups.length === 0}
                 className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm transition shadow-lg shadow-indigo-600/20 disabled:opacity-50"
               >
                 Upload & Ingest to Vector DB
