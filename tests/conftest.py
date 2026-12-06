@@ -1,26 +1,17 @@
 import os
 import sys
+from unittest.mock import MagicMock, patch
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
-from unittest.mock import patch, MagicMock
 
-# Ensure project root is in path and safe UTF-8 encoding on Windows
+# Ensure project root is in path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-sys.path.insert(0, PROJECT_ROOT)
-
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
-
-from src.main import app
-from src.db.connection import get_db
-from src.db.models import Base
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 # Setup shared in-memory SQLite with StaticPool so all connections and threads share the same database
 SQLALCHEMY_DATABASE_URL = "sqlite://"
@@ -32,16 +23,32 @@ engine = create_engine(
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+
 @pytest.fixture(scope="session")
 def project_root():
     return PROJECT_ROOT
 
+
 @pytest.fixture(autouse=True)
-def init_test_db():
-    """Create all tables before each test, and clean up after."""
+def init_test_db(monkeypatch):
+    """Bind app DB engine/SessionLocal to in-memory SQLite and reset tables per test."""
+    from config import Config
+    import src.db.connection as db_conn
+    from src.db.models import Base
+
+    monkeypatch.setattr(db_conn, "engine", engine)
+    monkeypatch.setattr(db_conn, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_USER", "bootstrap_admin")
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", "BootstrapPass123!")
+    monkeypatch.setattr(Config, "JWT_SECRET", "test_jwt_secret_at_least_32_chars_long")
+    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", "TestPostgresPass123!")
+    monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", "test_minio_access_key")
+    monkeypatch.setattr(Config, "MINIO_SECRET_KEY", "test_minio_secret_key")
+
     Base.metadata.create_all(bind=engine)
     yield
     Base.metadata.drop_all(bind=engine)
+
 
 @pytest.fixture()
 def db_session(init_test_db):
@@ -51,28 +58,39 @@ def db_session(init_test_db):
     finally:
         db.close()
 
+
 @pytest.fixture()
-def client(db_session):
+def client(db_session, monkeypatch):
+    from src.db.connection import get_db
+    from src.main import app
+
+    monkeypatch.setattr("src.main.init_dbs", lambda: None)
+
     def override_get_db():
         db = TestingSessionLocal()
         try:
             yield db
         finally:
             db.close()
-            
+
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, base_url="https://testserver") as c:
         yield c
     app.dependency_overrides.clear()
+
 
 # ==========================================
 # External Service Mocks & Test Overrides
 # ==========================================
 
 @pytest.fixture(autouse=True)
-def disable_rate_limiter():
+def disable_rate_limiter(request):
     """Disable slowapi rate limits during testing to prevent 429 errors."""
+    if "client" not in request.fixturenames:
+        yield
+        return
     from src.main import limiter
+
     if hasattr(limiter, "enabled"):
         original_state = limiter.enabled
         limiter.enabled = False
@@ -81,11 +99,13 @@ def disable_rate_limiter():
     else:
         yield
 
+
 @pytest.fixture(autouse=True)
 def mock_qdrant():
     """Prevent tests from attempting to connect to Qdrant."""
     with patch("src.db.connection.qdrant_client") as m:
         yield m
+
 
 @pytest.fixture(autouse=True)
 def mock_redis():
@@ -96,15 +116,23 @@ def mock_redis():
     except Exception:
         yield None
 
+
 @pytest.fixture(autouse=True)
-def mock_minio():
+def mock_minio(request):
     """Prevent tests from attempting to connect to MinIO."""
+    if "client" not in request.fixturenames:
+        yield None
+        return
     with patch("src.main.minio_client") as m:
         yield m
 
+
 @pytest.fixture(autouse=True)
-def mock_celery():
+def mock_celery(request):
     """Prevent tests from dispatching real Celery tasks."""
+    if "client" not in request.fixturenames:
+        yield None
+        return
     with patch("src.main.ingest_file_task.delay") as m:
         yield m
 

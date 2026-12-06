@@ -1,108 +1,107 @@
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List
+
 from config import Config
 
 logger = logging.getLogger(__name__)
 
-# Support both PyJWT and python-jose
 try:
     import jwt
-    from jwt import PyJWKClient, PyJWTError
+    from jwt import PyJWKClient
+
     HAS_PYJWT = True
 except ImportError:
     HAS_PYJWT = False
     jwt = None
     PyJWKClient = None
-    PyJWTError = Exception
-
-try:
-    from jose import jwt as jose_jwt
-    HAS_JOSE = True
-except ImportError:
-    HAS_JOSE = False
-    jose_jwt = None
 
 _jwks_client = None
+_jwks_issuer = None
+
 
 def get_jwks_client():
-    global _jwks_client
-    if _jwks_client is None and HAS_PYJWT and Config.OIDC_ISSUER_URL:
+    global _jwks_client, _jwks_issuer
+    if not HAS_PYJWT or not Config.OIDC_ISSUER_URL:
+        return None
+    issuer = Config.OIDC_ISSUER_URL.rstrip("/")
+    if _jwks_client is None or _jwks_issuer != issuer:
         try:
-            jwks_url = f"{Config.OIDC_ISSUER_URL.rstrip('/')}/protocol/openid-connect/certs"
+            jwks_url = f"{issuer}/protocol/openid-connect/certs"
             _jwks_client = PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=3600)
+            _jwks_issuer = issuer
             logger.info(f"OIDC JWKS Client initialized for {jwks_url}")
         except Exception as e:
             logger.warning(f"Could not initialize OIDC JWKS Client: {e}")
+            return None
     return _jwks_client
+
 
 def verify_oidc_token(token: str) -> Dict[str, Any]:
     """
-    Verifies an OIDC JWT against the configured Identity Provider (Keycloak / Okta / Azure AD).
-    Extracts user identity and groups/roles for payload-level ACL enforcement.
+    Verifies an OIDC JWT against the configured Identity Provider JWKS endpoint.
+    Fails closed (returns {}) on any missing config, JWKS failure, signature, issuer, or audience error.
     """
-    if not token:
+    if not token or not HAS_PYJWT or not Config.OIDC_ISSUER_URL:
+        return {}
+
+    expected_audience = Config.OIDC_AUDIENCE or Config.OIDC_CLIENT_ID
+    if not expected_audience:
+        logger.warning("OIDC audience/client_id is not configured; failing closed.")
         return {}
 
     jwks_client = get_jwks_client()
-    payload = {}
+    if not jwks_client:
+        return {}
 
     try:
-        if jwks_client and HAS_PYJWT:
-            signing_key = jwks_client.get_signing_key_from_jwt(token)
-            decode_kwargs = {
-                "algorithms": ["RS256", "RS384", "RS512"],
-                "options": {"verify_aud": bool(Config.OIDC_AUDIENCE)}
-            }
-            if Config.OIDC_AUDIENCE:
-                decode_kwargs["audience"] = Config.OIDC_AUDIENCE
-            if Config.OIDC_ISSUER_URL:
-                decode_kwargs["issuer"] = Config.OIDC_ISSUER_URL
+        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        payload = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256", "RS384", "RS512"],
+            audience=expected_audience,
+            issuer=Config.OIDC_ISSUER_URL,
+            options={
+                "verify_signature": True,
+                "verify_exp": True,
+                "verify_iss": True,
+                "verify_aud": True,
+                "require": ["exp", "iss", "sub"],
+            },
+        )
 
-            payload = jwt.decode(
-                token,
-                signing_key.key,
-                **decode_kwargs
-            )
-        elif HAS_JOSE:
-            # Jose unverified decode / local validation fallback
-            payload = jose_jwt.get_unverified_claims(token)
-        elif HAS_PYJWT:
-            payload = jwt.decode(token, options={"verify_signature": False})
-        else:
-            logger.warning("No JWT decoding library available for OIDC.")
+        sub = payload.get("sub")
+        if not isinstance(sub, str) or not sub.strip():
             return {}
 
-        # Standardize extracted user and groups
         username = (
             payload.get("preferred_username")
             or payload.get("email")
-            or payload.get("sub")
-            or "oidc_user"
+            or sub
         )
-        
-        # Extract groups/roles from various standard OIDC claim locations
-        groups: List[str] = []
-        if "groups" in payload and isinstance(payload["groups"], list):
-            groups.extend(payload["groups"])
-        if "realm_access" in payload and isinstance(payload["realm_access"], dict):
-            realm_roles = payload["realm_access"].get("roles", [])
-            if isinstance(realm_roles, list):
-                groups.extend(realm_roles)
-        if "roles" in payload and isinstance(payload["roles"], list):
-            groups.extend(payload["roles"])
 
-        # Default to Public if no groups found
-        if not groups:
-            groups = ["Public"]
-        elif "Public" not in groups:
+        # Extract groups/roles from standard OIDC list claims only
+        groups: List[str] = []
+        for claim_key in ("groups", "roles"):
+            claim_val = payload.get(claim_key)
+            if isinstance(claim_val, list):
+                groups.extend(str(g).strip() for g in claim_val if isinstance(g, str) and g.strip())
+
+        realm_access = payload.get("realm_access")
+        if isinstance(realm_access, dict):
+            realm_roles = realm_access.get("roles", [])
+            if isinstance(realm_roles, list):
+                groups.extend(str(r).strip() for r in realm_roles if isinstance(r, str) and r.strip())
+
+        if "Public" not in groups:
             groups.append("Public")
 
         return {
             "sub": username,
-            "groups": list(set(groups)),
+            "groups": sorted(set(groups)),
             "email": payload.get("email"),
             "auth_type": "oidc",
-            "raw_payload": payload
+            "raw_payload": payload,
         }
     except Exception as e:
         logger.warning(f"OIDC token verification failed: {e}")

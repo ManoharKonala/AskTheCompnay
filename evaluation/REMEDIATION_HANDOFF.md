@@ -1,0 +1,173 @@
+# AskTheCompany — Agent Remediation Handoff & Remaining Roadmap
+
+> **Purpose:** Read this file alongside [FINDINGS.csv](FINDINGS.csv), [EVALUATION.md](EVALUATION.md), and [ARCHITECTURE.md](ARCHITECTURE.md) before making any changes. It captures the exact current state of the repository, locked user decisions, what has already been fixed and verified, and the remaining ordered work queue.
+
+---
+
+## 1. Current Repository State
+
+- **Git Branch:** `remediation/audit-fixes` (branched from audit baseline `e15fa3d` and pushed to `origin`).
+- **Latest Audit Tracker Commit:** `d83e3ae` (`docs(audit): add evaluation reports and update findings tracker through F-014`).
+- **Findings Progress (31 total in [FINDINGS.csv](FINDINGS.csv)):**
+  - **8 `FIXED`:** `F-001`, `F-002`, `F-003`, `F-004`, `F-005`, `F-006`, `F-013`, `F-014`
+  - **1 `PARTIAL`:** `F-012` (test isolation & dead SQLite fallback removed; Alembic migrations remain in Phase D)
+  - **22 `OPEN`:** Remaining Phase B (`F-015`, `F-007`, `F-011`), Phase C (`F-008`, `F-009`, `F-010`, `F-018`, `F-019`, `F-021`, `F-022`, `F-023`), Phase D (`F-016`, `F-017`, `F-024`, `F-025`, `F-026`, `F-027`, `F-030`, plus `F-012` Alembic & Fresh-DB dev seeding), and Phase E deferred items (`F-020`, `F-028`, `F-029`, `F-031`).
+
+### Completed Commits on `remediation/audit-fixes`
+
+| Commit | Finding | Summary of What Changed |
+| :--- | :--- | :--- |
+| `8947f17` | `F-012` (`PARTIAL`) | Removed dead SQLite fallback around lazy `create_engine` in `src/db/connection.py`; isolated `tests/conftest.py` using `StaticPool` in-memory SQLite and patched `init_dbs` in `client` fixture. |
+| `373a0cb` | `F-002` (`FIXED`) | Fixed semantic cache ACL leakage in `src/retrieval/search.py` and `src/main.py`: requires user groups to be a superset of all cached `allowed_groups`, rejects empty `allowed_groups`, increased `num_results=20` to prevent shadowing, and skips caching empty/refused answers. |
+| `f62a544` | `F-001` (`FIXED`) | Removed all unverified JWT fallbacks (`get_unverified_claims`, `verify_signature: False`) in `src/auth/oidc.py`; enforces RS256/384/512, signature, `exp`, `iss`, and `aud`; added `_require_admin` helper in `src/main.py` and negative RBAC tests for all 4 `/admin/*` routes. |
+| `afa2293` | `F-003` (`FIXED`) | Replaced fail-open global Presidio init in `src/ingestion/parsers.py` with fail-closed `init_presidio()` using `NlpEngineProvider` + `en_core_web_sm`; `IngestionPipeline.__init__` fails fast before loading `BGE-M3`; removed `\|\| true` from `Dockerfile` spaCy download. |
+| `f8b988a` | `F-004` (`FIXED`) | Added `APP_ENV` (default `"production"`), `BOOTSTRAP_ADMIN_USER/PASSWORD`, and `MAX_UPLOAD_BYTES` (25MB default) to `config.py`/`.env.example`; restricted `/auth/register` to admin-only outside `APP_ENV=dev`, forbade extra fields (`groups`/`role`) on `UserRegister`, seeded bootstrap admin in lifespan, restricted `/ingest` and `/ingest/file` to `admin`/`ingestor`, sanitized uploaded filenames, and enforced streaming size caps. |
+| `8b1d6e8` | `F-005` (`FIXED`) | Added `validate_allowed_groups` against `Config.KNOWN_ACL_GROUPS`; removed in-file `> **Allowed Groups:**` parsing in `ConfluenceParser` and filename heuristics in `ExcelCSVParser`; made `allowed_groups` form field mandatory (`400` on missing/empty/unknown) on `POST /ingest/file`; added `allowed_groups` column to `FailedIngestion` and updated `SEED_FILE_ACLS`, `frontend/src/app/admin/page.tsx`, `frontend/src/lib/api.ts`, and `src/app.py`. |
+| `2c59c29` | `F-006` (`FIXED`) | Upgraded `next` from `14.2.4` to `^16.5.0` via `npm audit fix --force` (`0` vulnerabilities in `npm audit`), updated `frontend/tsconfig.json`, and committed `frontend/package-lock.json`. |
+| `cbf95f1` | `F-013` (`FIXED`) | Added `Config.validate_runtime_secrets()` failing startup outside `APP_ENV=dev` if `JWT_SECRET`, `POSTGRES_PASSWORD`, `MINIO_*`, or `BOOTSTRAP_ADMIN_PASSWORD` are missing or insecure defaults; made `src/auth/jwt.py` read `Config.JWT_SECRET` dynamically; removed hardcoded secrets from `docker-compose.yml` using `${VAR:?...}`. |
+| `38147c1` | `F-014` (`FIXED`) | Moved browser auth to `HttpOnly; SameSite=Lax` cookies (`Secure` outside `dev`) while keeping `Authorization: Bearer`; added CSRF custom-header check (`X-Requested-With: XMLHttpRequest` or `X-CSRF-Check: 1`) on cookie-authenticated mutating routes; added `POST /auth/logout` and `GET /auth/me`; restricted CORS methods/headers; removed `atc_token` `localStorage` storage and hardcoded demo passwords from `frontend/` (`NEXT_PUBLIC_DEMO_MODE=true` gate only prefills username). |
+
+---
+
+## 2. Environment, Verification Baseline & Known Runtime Gaps
+
+### Verified Checks (as of `38147c1`)
+- **Python Environment:** Must use **Python 3.11** (Python 3.13 fails building `tokenizers==0.13.3` required by `FlagEmbedding==1.2.0` -> `transformers==4.33.0` without Rust). `en_core_web_sm` must be installed in the 3.11 venv (`python -m spacy download en_core_web_sm`).
+- **Backend Tests:**
+  - Full suite at `cbf95f1` (`F-013`): **`25 passed`** (`pytest tests/ -v`).
+  - `tests/test_api.py` at `38147c1` (`F-014`): **`16 passed`** (`pytest tests/test_api.py -v`).
+- **Strict `ruff`:** Passed (`0` errors) on all files modified across `F-001..F-014`. Untouched files (e.g. `tests/evaluation.py`, etc.) still have strict lint errors to be resolved in `F-026`; run `ruff check src/ tests/ config.py` to view current exact count.
+- **Frontend:**
+  - `npm audit`: **`0 vulnerabilities`** (down from 1 critical, 1 high).
+  - `npx tsc --noEmit`: Passed (`0` errors).
+  - `npx next build --webpack`: Passed (`next@16.5.0`). Note: on restricted Windows sandboxes, Next.js 16 Turbopack fails PostCSS loopback IPC (`connect EACCES 127.0.0.1:...`), while `--webpack` (or standard unsandboxed environments) succeeds.
+- **`bandit -r src/ config.py`:** Still has `7` baseline issues in `src/app.py` (`6 Medium B113` missing `timeout` on `requests`, `1 Low B110` `try/except/pass`).
+
+### UNVERIFIED / Not Installed
+- **Docker Compose / Live Services:** Docker Desktop daemon was not running on the host (`open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`). `Qdrant`, `Postgres`, `Redis`, `MinIO`, `Ollama/vLLM`, `Keycloak`, `Langfuse`, `Prometheus`, `Grafana`, and `Celery` worker runtime behavior are **UNVERIFIED**.
+- **Unavailable Host Scanners:** `mypy`, `pip-audit`, `semgrep`, `gitleaks`, and `trivy` are not installed on the host.
+- **Local Untracked Artifacts:** `frontend/next-env.d.ts` and `frontend/tsconfig.tsbuildinfo` exist locally from `next build` (not committed; consider adding to `.gitignore` in Phase D).
+
+---
+
+## 3. Locked User Decisions & Rules (Do Not Re-Ask)
+
+1. **Public Auth / API Shape (`F-014`, `F-004`, `F-005`):**
+   - Keep `Authorization: Bearer` alongside `HttpOnly` cookie auth + CSRF custom-header guard on cookie-auth mutating routes.
+   - `APP_ENV` defaults to `"production"`; dev behavior requires explicit `APP_ENV=dev`.
+   - `POST /auth/register` is admin-only outside `APP_ENV=dev`, forbids `groups`/`role` in payload, and always sets `groups=["Public"]`.
+   - `POST /ingest/file` requires explicit `allowed_groups` form field (rejects missing/empty/unknown with `400`); never trusts filenames or in-file headers.
+2. **Escalation Triggers (Ask User Before Proceeding):**
+   - Deleting `src/app.py` (Streamlit UI).
+   - Any DB schema change requiring a data migration on existing rows.
+   - Swapping the embedding/reranker library (`FlagEmbedding` / `BAAI/bge-m3` / `BAAI/bge-reranker-v2-m3`).
+   - Changing the public API shape beyond the approved decisions above.
+   - Changing the storage backend (e.g., replacing MinIO).
+3. **Engineering Rules:**
+   - **One finding at a time:** red test -> fix -> green test -> strict `ruff` -> commit `fix(F-0XX): <what>` -> update `evaluation/FINDINGS.csv` (`status` + `commit`).
+   - **Never weaken tests or lint rules** (`# noqa` / ruff `--ignore` disallowed).
+   - **Never claim what wasn't run:** Mark unexecuted runtime checks `UNVERIFIED` with exact runnable commands.
+   - **Keep `.env.example` in sync** with every new environment variable; never commit secrets.
+
+---
+
+## 4. Remaining Work Queue (Execute in Order)
+
+### Phase B (Remaining P0 Security & Reliability)
+
+1. **`F-015` — Streamlit XSS Escaping (`src/app.py`)**
+   - Wrap UI execution under `if __name__ == "__main__":` (or extract pure HTML render helpers `render_answer_card_html`, `render_chunk_card_html`) and apply `html.escape()` to `answer`, `filename`, `text_content`, `source_type`, `badge_class`, and every `allowed_groups` badge rendered via `unsafe_allow_html=True` (and sidebar group badges).
+   - **Red->Green Test:** Pass `<script>alert(1)</script>`, `<img src=x onerror=alert(1)>`, and `<b>HR</b>` in chunk/answer payloads and assert raw tags are absent and escaped `&lt;script&gt;` is present.
+2. **`F-007` — Stop Swallowing Ingestion Errors (`src/ingestion/pipeline.py`, `src/celery_app.py`)**
+   - In `IngestionPipeline.ingest_file`, re-raise parser, MinIO, DB, and Qdrant exceptions instead of logging and returning cleanly; ensure temp file cleanup runs in `finally`. Also check `ExcelCSVParser.parse` / `PDFParser.parse` in `src/ingestion/parsers.py` (`try/except` returning `[]` silently hides `unstructured` failures — re-raise so corrupt PDFs/CSVs retry and enter DLQ).
+   - **Red->Green Test:** Run `ingest_file_task` in eager mode (or simulated final retry `retries=max_retries`) on a corrupt file and assert it raises and writes a `FAILED` record into `failed_ingestions`.
+3. **`F-011` — Typed LLM Outage Handling (`src/retrieval/llm.py`, `src/main.py`)**
+   - Define `class LLMServiceError(Exception)` and raise it from `call_vllm` / `call_ollama` on HTTP/request/timeout/response-shape errors instead of returning `"Error: Unable to reach..."`.
+   - In `src/main.py` `/query` (and `SearchService.search` HyDE call), catch `LLMServiceError` and return HTTP `502`/`503` (never HTTP `200`, never write error messages to semantic cache).
+   - **Red->Green Test:** Mock Ollama/vLLM connection failure -> assert `/query` returns `502`/`503` and `semantic_cache_set` is not called.
+
+---
+
+### Phase C (Correctness & Reliability)
+
+4. **`F-008` — Qdrant `is_active` Tombstones & Cache Eviction on Re-Ingest (`src/ingestion/pipeline.py`, `src/retrieval/search.py`, `src/main.py`)**
+   - Add `"is_active": True` to Qdrant point payloads in `ingest_file`.
+   - When a document (`filename`, `source_type`) is replaced/re-ingested, update prior Qdrant points (matching `document_id` or `filename`+`source_type`) via `qdrant_client.set_payload(..., payload={"is_active": False}, ...)` (or filter by `must=[FieldCondition(key="document_id", ...)]`).
+   - Add `FieldCondition(key="is_active", match=MatchValue(value=True))` to `acl_filter` in `SearchService.search`.
+   - Invalidate semantic cache entries that could serve stale or newly restricted content when a document is retired/replaced (e.g. track `doc_ids`/`source_docs` in cache payload and delete matching `cache:*` keys on re-ingest, or clear affected cache entries).
+5. **`F-009` — MinHash LSH Versioning & Redis URL Parsing (`src/ingestion/pipeline.py`)**
+   - Fix `MinHashLSH` Redis connection config using `urllib.parse.urlparse(Config.REDIS_URL)` (support password/username, custom port, `db`, and `rediss://` TLS instead of naive `.split("://")[1].split(":")[0]` + hardcoded `6379`).
+   - Scope LSH deduplication so replacing/re-ingesting a document does not get blocked by chunks belonging to an older/inactive version of the same document (`filename`), and include `version` in `lsh_key` (or remove old version's keys before checking/inserting).
+6. **`F-010` — Aggregate Colliding Sparse Indices (`src/ingestion/pipeline.py`)**
+   - In `get_sparse_vector`, accumulate `lexical_weights` into a `Dict[int, float]` keyed by `hash_token(str(token))` (summing or taking `max` on hash collisions) before sorting keys into unique `indices` and `values`.
+7. **`F-019` — Thread-Safe DB Sessions in `/query` (`src/main.py`)**
+   - Remove shared request `db: Session` from `_record_cache_audit` and `_record_query_audit` inside `run_in_threadpool`; open and close a dedicated `db_connection.SessionLocal()` inside each threadpool function.
+8. **`F-018` — Confidence Gate Fail-Closed, Prompt Delimiters & Strict Citation Refusal (`src/retrieval/search.py`, `src/retrieval/llm.py`)**
+   - In `SearchService.search`, do **not** assign synthetic `1.0 - idx * 0.1` scores when `self.reranker is None` (fail closed or mark `rerank_available=False` so `LLMService.generate_answer` refuses if reranker is unavailable, or require explicit config).
+   - Wrap retrieved document chunks with clear prompt-injection delimiters (e.g. `<untrusted_document_chunk index="...">...</untrusted_document_chunk>`) and instruct the system prompt to treat chunk text strictly as data, ignoring any instructions inside documents.
+   - In `LLMService.generate_answer`, if `citations` is empty after validation (no valid `[Source: filename]` citations), refuse instead of returning ungrounded claims.
+9. **`F-022` — `/health/live` and `/health/ready` Probes (`src/main.py`)**
+   - Keep `/health/live` returning `200 {"status": "alive"}` (liveness).
+   - Add `/health/ready` (and align `/health`) returning HTTP **`503`** when PostgreSQL, Qdrant, Redis, or configured LLM backend (`OLLAMA_HOST` / `VLLM_API_URL`) is unreachable.
+10. **`F-023` — Idempotent Ingestion & Compensation (`src/ingestion/pipeline.py`)**
+    - Ensure retries do not create orphaned active PostgreSQL `Document` rows or duplicate versions if Qdrant upsert fails: compute a content hash / idempotency check or compensate (rollback/delete newly inserted PG `Document`/`DocumentChunk` and restore prior version `is_active=1` if Qdrant upsert raises).
+11. **`F-021` — Configurable Embedding Batch Size (`src/ingestion/pipeline.py`, `config.py`)**
+    - Replace hardcoded `batch_size=1` in `self.model.encode(...)` with `Config.EMBEDDING_BATCH_SIZE` (default `16`, configurable via `.env.example`).
+
+---
+
+### Phase D (Build, CI, Wiring, Verification)
+
+12. **`F-016` — Clean Dependencies & Lockfile (`requirements.txt`, lockfile)**
+    - Resolve/modernize `requirements.txt` so it installs cleanly in minutes on Python 3.11 (and ideally 3.13) without backtracking or Rust build failures; bump `FlagEmbedding`/`transformers` if compatible without breaking `BGEM3FlagModel`/`FlagReranker` APIs (check Rule 8: do NOT swap the embedding/reranker library without asking!).
+    - Audit & drop verified-unused dependencies (`llama-index` unused in `src/` — note `tests/evaluation.py` uses `SimpleDirectoryReader` unless updated; `structlog` if unused or use it in `F-024`; duplicate `python-jose` vs `PyJWT`; extra `opencv-*` if unused). Split `dev`/`eval`/`ocr` extras if helpful and commit a lockfile (`requirements.lock` or `uv.lock`).
+13. **`F-012` (cont.) — Alembic Database Migrations (`alembic/`, `src/db/connection.py`, `src/main.py`)**
+    - Initialize Alembic, generate an initial migration matching `src/db/models.py` (`User`, `Document`, `DocumentChunk`, `AuditLog`, `FailedIngestion`), and replace `Base.metadata.create_all()` in app `lifespan` (and `init_postgres()`) with migrations (keeping test SQLite setup isolated in `tests/conftest.py`).
+14. **`F-017` — Frontend Dockerfile, Compose Wiring, Healthchecks & Non-Root Users (`frontend/Dockerfile`, `Dockerfile`, `docker-compose.yml`, `src/app.py`)**
+    - Add `frontend/Dockerfile` (non-root user) and `frontend` service to `docker-compose.yml` (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_DEMO_MODE`).
+    - Fix `src/app.py:18` to read `API_URL = os.getenv("API_URL", "http://localhost:8000")`.
+    - Add non-root user to backend `Dockerfile` and `healthcheck` directives + resource/restart settings in `docker-compose.yml`.
+    - Fix Langfuse `DATABASE_URL` / env vars cleanly.
+15. **`F-030` — Pin Image Digests/Versions, Remove External DNS, Document MinIO License (`docker-compose.yml`, `NOTES.md`)**
+    - Replace all `:latest` tags (`qdrant`, `minio`, `ollama`, `prometheus`, `grafana`) with pinned versions/digests.
+    - Remove `dns: [8.8.8.8, 8.8.4.4]` from `ollama` in `docker-compose.yml`.
+    - Create `NOTES.md` noting MinIO's `AGPLv3` licensing risk for user decision (do not change storage backend without approval).
+16. **`F-024` — Observability Fixes (`prometheus.yml`, `src/main.py`, `src/retrieval/llm.py`, `.env.example`, `docker-compose.yml`)**
+    - Change `prometheus.yml` scrape target from `host.docker.internal:8000` to `api:8000`.
+    - Bind `X-Request-ID` into structured JSON logging (`structlog` or `logging` filter/formatter) across requests.
+    - Add `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` to `.env.example` and `docker-compose.yml` `api` service; add retrieval/rerank spans.
+17. **`F-026` & `F-027` — Strict CI, Type Checking & Frontend Lint (`.github/workflows/ci.yml`, `frontend/package.json`, `frontend/.eslintrc.json`)**
+    - Add `eslint`, `eslint-config-next`, and `.eslintrc.json` to `frontend/` so `npm run lint` runs non-interactively.
+    - Clean remaining strict `ruff` errors across `src/`, `tests/`, `config.py` and remove `--ignore E501,E402,F401,F841,B008` from `.github/workflows/ci.yml`.
+    - Add `mypy` (or `pyright`), `bandit`, `pip-audit` (or `uv` audit), and frontend `npm ci` + `npm run lint` + `npx tsc --noEmit` + `npm run build` + `npm audit` to `.github/workflows/ci.yml`.
+    - Remove `|| true` from `spacy download` in `.github/workflows/ci.yml`.
+18. **Fresh-DB Dev Seeding DX (`src/main.py` or seed script)**
+    - Only when `APP_ENV == "dev"` (never in production!), allow optional dev-mode demo user seeding (passwords read from env, never hardcoded) so Next.js login works out-of-the-box on a clean dev DB.
+19. **`F-025` — Fix RAGAS Evaluation Harness (`tests/evaluation.py`)**
+    - Replace `search_service.hybrid_search(..., top_k=2)` with `search_service.search(..., limit=2)`.
+    - Generate real answers via `LLMService.generate_answer()` instead of copying `ground_truth`.
+    - Align salary-band ground truths with `data/seed/excel/employee_salary_bands.csv` (`L1`, `L2`, `M1`, `D1`).
+    - Mark live execution `UNVERIFIED` unless Ollama/Qdrant are running.
+20. **Final Smoke Test (or Runnable Checklist if Docker Unavailable)**
+    - If Docker is running: `docker compose up -d`, ingest seed docs, verify Presidio PII redaction, query as `Public` vs `HR` vs `admin` verifying ACLs, verify semantic cache isolation across groups, force a corrupt file verifying Celery DLQ + `/admin/dlq/{id}/retry`, send forged OIDC token verifying `401`.
+    - If Docker is unavailable: provide the exact runnable command checklist and mark live smoke test `UNVERIFIED`.
+
+---
+
+### Phase E (Out of Scope — Stop After Phase D)
+Do **not** implement these without explicit user approval:
+- `F-020`: Split embedding/reranking into separate inference service + async `httpx` LLM client.
+- `F-028`: Audit-log PII redaction, multi-tenancy, retention policies, document upload audit logs.
+- `F-029`: Real OIDC Authorization Code + PKCE browser flow in Next.js.
+- `F-031`: Full documentation rewrite (`README.md`, `docs/`, `sentient_foundation_pitch_deck.md`).
+
+---
+
+## 5. Final Verification Checklist Before Reporting
+
+- [ ] Every finding `F-001..F-031` is present in [FINDINGS.csv](FINDINGS.csv) with a valid `status` (`FIXED` / `PARTIAL` / `UNVERIFIED` / `DEFERRED` / `WONTFIX`) and commit hash (where fixed).
+- [ ] `ruff check src/ tests/ config.py` passes with `0` errors and no new ignores.
+- [ ] `pytest tests/ -v` passes with `0` failures/errors.
+- [ ] `cd frontend && npm run lint && npx tsc --noEmit && npm run build && npm audit` passes with `0` errors and `0` vulnerabilities.
+- [ ] `bandit -r src/ config.py` re-run and delta reported honestly.
+- [ ] All unexecuted runtime checks (e.g. Docker Compose, Ollama, Keycloak, RAGAS live run) are explicitly labeled `UNVERIFIED` with exact runnable commands.

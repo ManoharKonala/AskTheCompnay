@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import {
-  getStoredToken,
+  fetchCurrentUser,
   triggerSeedIngest,
   uploadAndIngest,
   fetchAuditLogs,
@@ -13,13 +13,21 @@ import {
 } from "@/lib/api";
 
 export default function AdminPage() {
-  const [token, setToken] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
   const [activeTab, setActiveTab] = useState<"ingest" | "dlq" | "audit">("ingest");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // File upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
+  const knownGroups = ["Public", "HR", "Management", "Engineering", "Finance", "admin"];
+
+  const toggleGroup = (group: string) => {
+    setSelectedGroups((prev) =>
+      prev.includes(group) ? prev.filter((g) => g !== group) : [...prev, group]
+    );
+  };
 
   // DLQ state
   const [dlqRecords, setDlqRecords] = useState<DLQRecord[]>([]);
@@ -30,14 +38,15 @@ export default function AdminPage() {
   const [auditTotal, setAuditTotal] = useState(0);
 
   useEffect(() => {
-    const t = getStoredToken();
-    setToken(t);
+    fetchCurrentUser().then((u) => {
+      setAuthenticated(Boolean(u));
+    });
   }, []);
 
   const loadDLQ = async () => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      const data = await fetchDLQRecords(token);
+      const data = await fetchDLQRecords();
       setDlqRecords(data.records || []);
       setDlqTotal(data.total || 0);
     } catch (err: any) {
@@ -46,9 +55,9 @@ export default function AdminPage() {
   };
 
   const loadAuditLogs = async () => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      const data = await fetchAuditLogs(token);
+      const data = await fetchAuditLogs();
       setAuditLogs(data.logs || []);
       setAuditTotal(data.total || 0);
     } catch (err: any) {
@@ -57,21 +66,21 @@ export default function AdminPage() {
   };
 
   useEffect(() => {
-    if (token) {
+    if (authenticated) {
       if (activeTab === "dlq") loadDLQ();
       if (activeTab === "audit") loadAuditLogs();
     }
-  }, [activeTab, token]);
+  }, [activeTab, authenticated]);
 
   const handleSeedIngest = async () => {
-    if (!token) {
+    if (!authenticated) {
       setMessage({ type: "error", text: "Please log in with admin privileges first." });
       return;
     }
     setLoading(true);
     setMessage(null);
     try {
-      const res = await triggerSeedIngest(token);
+      const res = await triggerSeedIngest();
       setMessage({ type: "success", text: res.message || "Seed ingestion triggered!" });
     } catch (err: any) {
       setMessage({ type: "error", text: err.message || "Seed ingestion failed." });
@@ -82,7 +91,7 @@ export default function AdminPage() {
 
   const handleFileUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) {
+    if (!authenticated) {
       setMessage({ type: "error", text: "Please log in with admin privileges first." });
       return;
     }
@@ -90,13 +99,18 @@ export default function AdminPage() {
       setMessage({ type: "error", text: "Please choose a file to upload." });
       return;
     }
+    if (selectedGroups.length === 0) {
+      setMessage({ type: "error", text: "Please select at least one allowed ACL group." });
+      return;
+    }
 
     setLoading(true);
     setMessage(null);
     try {
-      const res = await uploadAndIngest(selectedFile, token);
-      setMessage({ type: "success", text: `Uploaded ${selectedFile.name}. Celery task: ${res.task}` });
+      const res = await uploadAndIngest(selectedFile, selectedGroups);
+      setMessage({ type: "success", text: `Uploaded ${selectedFile.name} (${selectedGroups.join(", ")}). Celery task: ${res.task}` });
       setSelectedFile(null);
+      setSelectedGroups([]);
     } catch (err: any) {
       setMessage({ type: "error", text: err.message || "Upload failed." });
     } finally {
@@ -105,9 +119,9 @@ export default function AdminPage() {
   };
 
   const handleRetryDLQ = async (id: number) => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      await retryDLQTask(id, token);
+      await retryDLQTask(id);
       setMessage({ type: "success", text: `Task ${id} re-dispatched to Celery worker.` });
       loadDLQ();
     } catch (err: any) {
@@ -204,9 +218,37 @@ export default function AdminPage() {
                 onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
                 className="w-full text-xs text-slate-400 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
               />
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-300 mb-1.5">
+                  Allowed ACL Groups (required, no default)
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {knownGroups.map((grp) => {
+                    const checked = selectedGroups.includes(grp);
+                    return (
+                      <label
+                        key={grp}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-mono cursor-pointer border transition ${
+                          checked
+                            ? "bg-blue-600/30 border-blue-500 text-blue-200"
+                            : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleGroup(grp)}
+                          className="sr-only"
+                        />
+                        {grp}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
               <button
                 type="submit"
-                disabled={loading || !selectedFile}
+                disabled={loading || !selectedFile || selectedGroups.length === 0}
                 className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm transition shadow-lg shadow-indigo-600/20 disabled:opacity-50"
               >
                 Upload & Ingest to Vector DB

@@ -56,20 +56,37 @@ def test_semantic_cache_logic(mocker):
     service.redisvl_index = mocker.MagicMock()
     service.VectorQuery = mocker.MagicMock()
     
-    # Mock cache hit with sufficient similarity
+    # Mock cache hit derived from HR + Public chunks (user must satisfy ALL groups)
     service.redisvl_index.query.return_value = [{
         "response_text": "cached response",
         "allowed_groups": "HR,Public",
         "vector_distance": 0.1 # Below the 0.15 threshold
     }]
     
-    # If user has HR, it should hit
+    # If user has HR (which implicitly includes Public), it may hit
     res = service.semantic_cache_lookup("query", ["HR"])
     assert res == "cached response"
     
-    # If user has only Engineering, it should hit because 'Public' is allowed
+    # If user has only Engineering, it MUST NOT hit (response used HR chunks)
     res_eng = service.semantic_cache_lookup("query", ["Engineering"])
-    assert res_eng == "cached response"
+    assert res_eng is None
+
+    # Multi-group answer (HR + Engineering): Engineering-only user MUST NOT hit
+    service.redisvl_index.query.return_value = [{
+        "response_text": "multi-group secret",
+        "allowed_groups": "HR,Engineering",
+        "vector_distance": 0.1
+    }]
+    assert service.semantic_cache_lookup("query", ["Engineering"]) is None
+    assert service.semantic_cache_lookup("query", ["HR", "Engineering"]) == "multi-group secret"
+
+    # Empty allowed_groups MUST NOT bypass ACLs
+    service.redisvl_index.query.return_value = [{
+        "response_text": "untagged response",
+        "allowed_groups": "",
+        "vector_distance": 0.1
+    }]
+    assert service.semantic_cache_lookup("query", ["Public"]) is None
     
     # Now simulate a cache entry restricted only to 'Management'
     service.redisvl_index.query.return_value = [{
@@ -83,3 +100,24 @@ def test_semantic_cache_logic(mocker):
     
     # Management user can see it
     assert service.semantic_cache_lookup("query", ["Management"]) == "secret cached response"
+
+    # Shadowing test: closer Management entry must not shadow a valid Public entry
+    service.redisvl_index.query.return_value = [
+        {
+            "response_text": "management secret",
+            "allowed_groups": "Management",
+            "vector_distance": 0.05,
+        },
+        {
+            "response_text": "public answer",
+            "allowed_groups": "Public",
+            "vector_distance": 0.10,
+        },
+    ]
+    assert service.semantic_cache_lookup("query", ["Public"]) == "public answer"
+    assert service.VectorQuery.call_args.kwargs.get("num_results", 1) > 1
+
+    # Refused/empty allowed_groups must never be cached
+    service.redis_client = mocker.MagicMock()
+    service.semantic_cache_set("query", "answer", [])
+    assert not service.redis_client.hset.called

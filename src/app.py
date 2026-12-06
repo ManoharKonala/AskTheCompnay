@@ -1,12 +1,11 @@
 import os
-from dotenv import load_dotenv
-load_dotenv()
 
-import streamlit as st
-import requests
-import json
 import pandas as pd
-from typing import Dict, Any, List
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Set page config
 st.set_page_config(
@@ -285,20 +284,33 @@ with tabs[1]:
         st.markdown("#### Upload Document")
         st.write("Upload a new file (PDF, Excel, Slack JSON, MD) directly.")
         uploaded_file = st.file_uploader("Choose a file")
+        selected_acl_groups = st.multiselect(
+            "Allowed ACL Groups (Required)",
+            ["Public", "HR", "Management", "Engineering", "Finance", "admin"],
+            default=[],
+        )
         if uploaded_file is not None:
             if st.button("📤 Upload & Ingest"):
-                with st.spinner("Uploading file..."):
-                    try:
-                        headers = {"Authorization": f"Bearer {st.session_state.token}"}
-                        files = {"file": (uploaded_file.name, uploaded_file.getvalue())}
-                        res = requests.post(f"{API_URL}/ingest/file", headers=headers, files=files)
-                        if res.status_code == 200:
-                            st.success("File uploaded and task dispatched!")
-                            st.json(res.json())
-                        else:
-                            st.error(f"Upload failed: {res.status_code} - {res.text}")
-                    except Exception as e:
-                        st.error(f"Connection error: {e}")
+                if not selected_acl_groups:
+                    st.error("Please select at least one allowed ACL group.")
+                else:
+                    with st.spinner("Uploading file..."):
+                        try:
+                            headers = {"Authorization": f"Bearer {st.session_state.token}"}
+                            files = {"file": (uploaded_file.name, uploaded_file.getvalue())}
+                            res = requests.post(
+                                f"{API_URL}/ingest/file",
+                                headers=headers,
+                                files=files,
+                                data={"allowed_groups": ",".join(selected_acl_groups)},
+                            )
+                            if res.status_code == 200:
+                                st.success("File uploaded and task dispatched!")
+                                st.json(res.json())
+                            else:
+                                st.error(f"Upload failed: {res.status_code} - {res.text}")
+                        except Exception as e:
+                            st.error(f"Connection error: {e}")
                     
     with col2:
         st.markdown("#### Database Inspection")

@@ -1,5 +1,3 @@
-import os
-import json
 import logging
 from typing import List, Dict, Any, Optional
 
@@ -76,7 +74,7 @@ class SearchService:
         except Exception as e:
             logger.error(f"Failed to connect to Redis/RedisVL: {e}")
 
-    def semantic_cache_lookup(self, query_text: str, user_groups: List[str]) -> str:
+    def semantic_cache_lookup(self, query_text: str, user_groups: List[str]) -> Optional[str]:
         if not self.redisvl_index:
             return None
         try:
@@ -90,33 +88,46 @@ class SearchService:
             raw_dense = embeddings['dense_vecs'][0]
             dense_vector = raw_dense.tolist() if hasattr(raw_dense, 'tolist') else raw_dense
 
-            # 2. RedisVL Vector Query
+            # 2. RedisVL Vector Query (fetch multiple candidates to avoid ACL shadowing)
             query = self.VectorQuery(
                 vector=dense_vector,
                 vector_field_name="query_vector",
                 return_fields=["response_text", "allowed_groups", "vector_distance"],
-                num_results=1,
+                num_results=20,
                 dialect=2
             )
             
             results = self.redisvl_index.query(query)
-            if results:
-                top_result = results[0]
-                distance = float(top_result.get("vector_distance", 1.0))
-                # Threshold for semantic equivalence (cosine distance)
-                if distance < 0.15: 
-                    allowed_groups_str = top_result.get("allowed_groups", "")
-                    required_groups = allowed_groups_str.split(",") if allowed_groups_str else []
-                    
-                    if not required_groups or any(g in user_groups for g in required_groups) or "Public" in required_groups:
-                        logger.info(f"Semantic cache hit! (distance: {distance})")
-                        return top_result.get("response_text")
+            if not results:
+                return None
+
+            effective_user_groups = set(user_groups or []) | {"Public"}
+
+            for candidate in results:
+                distance = float(candidate.get("vector_distance", 1.0))
+                if distance >= 0.15:
+                    continue
+
+                allowed_groups_str = candidate.get("allowed_groups", "")
+                required_groups = [g.strip() for g in allowed_groups_str.split(",") if g.strip()]
+                if not required_groups:
+                    continue
+
+                # User must be authorized for ALL groups associated with the cached answer
+                if set(required_groups).issubset(effective_user_groups):
+                    logger.info(f"Semantic cache hit! (distance: {distance})")
+                    return candidate.get("response_text")
         except Exception as e:
             logger.error(f"Semantic Cache lookup failed: {e}")
         return None
 
     def semantic_cache_set(self, query_text: str, response_text: str, allowed_groups: List[str]):
         if not self.redisvl_index or not self.redis_client:
+            return
+        if not response_text or not allowed_groups:
+            return
+        cleaned_groups = sorted({g.strip() for g in allowed_groups if g and g.strip()})
+        if not cleaned_groups:
             return
         try:
             import uuid
@@ -134,7 +145,7 @@ class SearchService:
             record = {
                 "query_text": query_text,
                 "response_text": response_text,
-                "allowed_groups": ",".join(allowed_groups)
+                "allowed_groups": ",".join(cleaned_groups)
             }
             # RedisVL requires vector field to be raw bytes if not using loaded pandas df
             # but load() handles it.

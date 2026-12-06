@@ -57,6 +57,7 @@ class FailedIngestion(Base):
     id = Column(Integer, primary_key=True, index=True)
     filepath = Column(String, nullable=False)
     source_type = Column(String, nullable=False)
+    allowed_groups = Column(JSON, nullable=True)
     error_message = Column(Text, nullable=False)
     retry_count = Column(Integer, default=0, nullable=False)
     status = Column(String, default="FAILED", nullable=False)  # "FAILED", "RETRIED", "RESOLVED"

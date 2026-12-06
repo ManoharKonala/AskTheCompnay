@@ -35,20 +35,22 @@ export interface DLQRecord {
   created_at: string;
 }
 
-export function getStoredToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("atc_token");
+export interface SessionUser {
+  username: string;
+  groups: string[];
 }
 
-export function getStoredUser(): { username: string; groups: string[] } | null {
+const CSRF_HEADER = { "X-Requested-With": "XMLHttpRequest" };
+
+export function getStoredUser(): SessionUser | null {
   if (typeof window === "undefined") return null;
   const user = localStorage.getItem("atc_user");
   return user ? JSON.parse(user) : null;
 }
 
-export function setStoredSession(token: string, username: string, groups: string[]) {
+export function setStoredSession(username: string, groups: string[]) {
   if (typeof window === "undefined") return;
-  localStorage.setItem("atc_token", token);
+  localStorage.removeItem("atc_token");
   localStorage.setItem("atc_user", JSON.stringify({ username, groups }));
 }
 
@@ -65,7 +67,11 @@ export async function loginUser(username: string, password: string) {
 
   const res = await fetch(`${API_URL}/auth/token`, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...CSRF_HEADER,
+    },
     body: formData.toString(),
   });
 
@@ -74,16 +80,38 @@ export async function loginUser(username: string, password: string) {
     throw new Error(err.detail || "Invalid credentials");
   }
 
-  const data = await res.json();
-  return data;
+  return res.json();
 }
 
-export async function queryRAG(query: string, token: string): Promise<QueryResponse> {
+export async function logoutUser() {
+  await fetch(`${API_URL}/auth/logout`, {
+    method: "POST",
+    credentials: "include",
+    headers: { ...CSRF_HEADER },
+  }).catch(() => null);
+  clearStoredSession();
+}
+
+export async function fetchCurrentUser(): Promise<SessionUser | null> {
+  const res = await fetch(`${API_URL}/auth/me`, {
+    credentials: "include",
+  });
+  if (!res.ok) {
+    clearStoredSession();
+    return null;
+  }
+  const user: SessionUser = await res.json();
+  setStoredSession(user.username, user.groups);
+  return user;
+}
+
+export async function queryRAG(query: string): Promise<QueryResponse> {
   const res = await fetch(`${API_URL}/query`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
+      ...CSRF_HEADER,
     },
     body: JSON.stringify({ query }),
   });
@@ -96,10 +124,11 @@ export async function queryRAG(query: string, token: string): Promise<QueryRespo
   return res.json();
 }
 
-export async function triggerSeedIngest(token: string) {
+export async function triggerSeedIngest() {
   const res = await fetch(`${API_URL}/ingest`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
+    headers: { ...CSRF_HEADER },
   });
 
   if (!res.ok) {
@@ -110,13 +139,18 @@ export async function triggerSeedIngest(token: string) {
   return res.json();
 }
 
-export async function uploadAndIngest(file: File, token: string) {
+export async function uploadAndIngest(file: File, allowedGroups: string[]) {
+  if (!allowedGroups || allowedGroups.length === 0) {
+    throw new Error("At least one ACL group must be selected.");
+  }
   const formData = new FormData();
   formData.append("file", file);
+  formData.append("allowed_groups", allowedGroups.join(","));
 
   const res = await fetch(`${API_URL}/ingest/file`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
+    headers: { ...CSRF_HEADER },
     body: formData,
   });
 
@@ -128,28 +162,29 @@ export async function uploadAndIngest(file: File, token: string) {
   return res.json();
 }
 
-export async function fetchAuditLogs(token: string, limit = 50) {
+export async function fetchAuditLogs(limit = 50) {
   const res = await fetch(`${API_URL}/admin/logs?limit=${limit}`, {
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
   });
 
   if (!res.ok) throw new Error("Failed to fetch audit logs");
   return res.json();
 }
 
-export async function fetchDLQRecords(token: string) {
+export async function fetchDLQRecords() {
   const res = await fetch(`${API_URL}/admin/dlq`, {
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
   });
 
   if (!res.ok) throw new Error("Failed to fetch DLQ records");
   return res.json();
 }
 
-export async function retryDLQTask(id: number, token: string) {
+export async function retryDLQTask(id: number) {
   const res = await fetch(`${API_URL}/admin/dlq/${id}/retry`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
+    headers: { ...CSRF_HEADER },
   });
 
   if (!res.ok) throw new Error("Failed to retry DLQ task");
