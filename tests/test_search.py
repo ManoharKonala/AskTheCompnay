@@ -202,3 +202,69 @@ def test_f008_active_version_filter_and_tombstone(tmp_path, mocker, monkeypatch)
         assert mock_redis.delete.called
     finally:
         db.close()
+
+
+def test_f009_lsh_redis_url_parsing_and_version_reupload(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from datasketch import MinHashLSH
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.db.models import Base, Document
+    import src.ingestion.pipeline as pipe_mod
+
+    cfg = pipe_mod.build_lsh_redis_config("rediss://svc:s3cr3t@redis.internal:6380/4")
+    assert cfg == {
+        "host": "redis.internal",
+        "port": 6380,
+        "db": 4,
+        "password": "s3cr3t",
+        "username": "svc",
+        "ssl": True,
+    }
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = TestingSession()
+
+    inmem_lsh = MinHashLSH(threshold=0.9, num_perm=128)
+    ingest_qdrant = MagicMock()
+    monkeypatch.setattr(pipe_mod, "qdrant_client", ingest_qdrant)
+    monkeypatch.setattr(pipe_mod, "lsh", inmem_lsh)
+    monkeypatch.setattr(pipe_mod, "redis_client", None)
+
+    pipeline = pipe_mod.IngestionPipeline.__new__(pipe_mod.IngestionPipeline)
+    pipeline.model = MagicMock()
+    pipeline.model.encode.return_value = {
+        "dense_vecs": [MagicMock(tolist=lambda: [0.1, 0.2])],
+        "lexical_weights": [{"alpha": 0.8}],
+    }
+    fake_parser = MagicMock()
+    pipeline.parsers = {"confluence": fake_parser}
+
+    sample_file = tmp_path / "policy.md"
+    sample_file.write_text("v1", encoding="utf-8")
+    same_text = "All employees receive twenty paid days of annual leave each calendar year."
+
+    try:
+        fake_parser.parse.return_value = [
+            {"chunk_index": 0, "text_content": same_text, "allowed_groups": ["HR"]}
+        ]
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+        assert "confluence:policy.md:v1:0" in inmem_lsh
+
+        # Re-uploading identical/similar content as a new version MUST succeed without collision
+        pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
+        docs = db.query(Document).order_by(Document.version.asc()).all()
+        assert len(docs) == 2
+        assert docs[1].is_active == 1
+        assert "confluence:policy.md:v1:0" not in inmem_lsh
+        assert "confluence:policy.md:v2:0" in inmem_lsh
+
+        # Uploading a DIFFERENT file with identical content MUST still be deduplicated
+        dup_file = tmp_path / "policy_copy.md"
+        dup_file.write_text("dup", encoding="utf-8")
+        pipeline.ingest_file(db, str(dup_file), "confluence", allowed_groups=["HR"])
+        assert db.query(Document).filter(Document.filename == "policy_copy.md").count() == 0
+    finally:
+        db.close()

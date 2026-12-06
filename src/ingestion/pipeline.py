@@ -1,7 +1,8 @@
 import os
 import hashlib
 import logging
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import redis
 from datasketch import MinHash, MinHashLSH
@@ -37,17 +38,40 @@ SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
 
 logger = logging.getLogger(__name__)
 
+def build_lsh_redis_config(redis_url: str) -> Dict[str, Any]:
+    """Parse REDIS_URL (auth, custom port, db, TLS) into datasketch Redis storage parameters."""
+    parsed = urlparse(redis_url)
+    cfg: Dict[str, Any] = {
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 6379,
+    }
+    path_db = (parsed.path or "").lstrip("/")
+    if path_db.isdigit():
+        cfg["db"] = int(path_db)
+    if parsed.password:
+        cfg["password"] = parsed.password
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.scheme == "rediss":
+        cfg["ssl"] = True
+    return cfg
+
+
+def _is_same_document_lsh_key(key: Any, source_type: str, filename: str) -> bool:
+    key_str = key.decode("utf-8", errors="ignore") if isinstance(key, bytes) else str(key)
+    return key_str.startswith(f"{source_type}:{filename}:") or key_str.startswith(f"{filename}_")
+
+
 # Initialize Redis client for LSH storage
 try:
     redis_client = redis.from_url(Config.REDIS_URL)
-    # Configure LSH to use redis
     lsh = MinHashLSH(
-        threshold=0.9, 
-        num_perm=128, 
+        threshold=0.9,
+        num_perm=128,
         storage_config={
-            'type': 'redis', 
-            'redis': {'host': Config.REDIS_URL.split("://")[1].split(":")[0], 'port': 6379}
-        }
+            "type": "redis",
+            "redis": build_lsh_redis_config(Config.REDIS_URL),
+        },
     )
 except Exception as e:
     logger.error(f"Failed to initialize MinHashLSH with Redis: {e}")
@@ -143,28 +167,28 @@ class IngestionPipeline:
                 logger.warning(f"No text extracted from {filename}")
                 return
 
-            # MinHash Deduplication
+            # MinHash Deduplication (allow updates to the same document; dedup across other docs)
             unique_chunks_data = []
+            pending_lsh = []
             for chunk in chunks_data:
                 text = chunk["text_content"]
                 m = MinHash(num_perm=128)
                 for word in text.split():
-                    m.update(word.encode('utf8'))
+                    m.update(word.encode("utf8"))
 
-                # Check if duplicate exists
                 is_duplicate = False
                 if lsh:
                     result = lsh.query(m)
-                    if len(result) > 0:
+                    other_matches = [
+                        k for k in result if not _is_same_document_lsh_key(k, source_type, filename)
+                    ]
+                    if other_matches:
                         is_duplicate = True
-                        logger.info(f"Duplicate chunk found and skipped: {result[0]}")
+                        logger.info(f"Duplicate chunk found and skipped: {other_matches[0]}")
 
                 if not is_duplicate:
                     unique_chunks_data.append(chunk)
-                    if lsh:
-                        # Insert into LSH using a unique key
-                        lsh_key = f"{filename}_{chunk['chunk_index']}"
-                        lsh.insert(lsh_key, m)
+                    pending_lsh.append((chunk, m))
 
             chunks_data = unique_chunks_data
 
@@ -287,6 +311,27 @@ class IngestionPipeline:
                         logger.warning(f"Failed to evict semantic cache on document update: {cache_err}")
 
             db.commit() # Single commit for all chunks
+
+            if lsh:
+                # Evict prior version LSH keys and insert current active version keys
+                for old_doc in prior_active_docs:
+                    for old_chunk in getattr(old_doc, "chunks", []):
+                        for old_key in (
+                            f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
+                            f"{filename}_{old_chunk.chunk_index}",
+                        ):
+                            try:
+                                if old_key in lsh:
+                                    lsh.remove(old_key)
+                            except Exception as lsh_err:
+                                logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
+                for chunk, m in pending_lsh:
+                    lsh_key = f"{source_type}:{filename}:v{new_version}:{chunk['chunk_index']}"
+                    try:
+                        if lsh_key not in lsh:
+                            lsh.insert(lsh_key, m)
+                    except Exception as lsh_err:
+                        logger.warning(f"Could not insert LSH key {lsh_key}: {lsh_err}")
         finally:
             if is_temp and os.path.exists(actual_filepath):
                 try:
