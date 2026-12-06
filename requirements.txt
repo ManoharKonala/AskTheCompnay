@@ -2,40 +2,33 @@
 fastapi==0.111.0
 uvicorn==0.24.0
 streamlit>=1.30.0
+python-multipart>=0.0.9
 
 # Models & Embeddings
-sentence-transformers>=2.3.0
-FlagEmbedding==1.2.0    # For BGE-M3 and BGE-Reranker
-torch>=2.0.0            # Required for FlagEmbedding on Windows
+sentence-transformers>=2.6.0,<4.0.0
+FlagEmbedding>=1.2.10,<2.0.0    # BGE-M3 and BGE-Reranker
+transformers>=4.44.0,<5.0.0
+torch>=2.2.0
 
 # Databases & Infrastructure
 qdrant-client==1.15.0
 sqlalchemy==2.0.23
+alembic>=1.13.0
 pg8000>=1.30.0
 redis==5.0.1
 
-# Parsers & Processing
-paddlepaddle>=2.5.0     # CPU version default
-paddleocr>=2.7.0
-pypdf==4.1.0            # Used in PDFParser
-pypdfium2==4.27.0       # Used for OCR fallback rendering
-pandas>=2.0.0           # For ExcelCSVParser
-openpyxl>=3.1.0         # For reading Excel files
-reportlab>=4.1.0        # Used for generating test PDFs
+# Document Parsing
+pandas>=2.0.0
+openpyxl>=3.1.0
+unstructured>=0.13.0
+spacy>=3.7.0
 
-# Utilities & Misc
+# Security, Utilities & Enterprise Features
 python-dotenv==1.0.0
-python-jose[cryptography]==3.3.0  # For JWT
-bcrypt==4.1.2                     # For password hashing
-
-# Testing
-pytest==8.2.1
-pytest-cov==5.0.0
-pytest-asyncio==0.23.6
-pytest-mock==3.14.0
-httpx==0.27.0
-
-# Enterprise Features
+python-jose[cryptography]==3.3.0
+PyJWT[crypto]>=2.8.0
+bcrypt==4.1.2
+requests>=2.31.0
 celery==5.4.0
 minio==7.2.7
 presidio-analyzer>=2.2.0
@@ -45,9 +38,4 @@ redisvl>=0.1.0
 langfuse>=2.0.0
 prometheus-fastapi-instrumentator>=6.0.0
 slowapi>=0.1.9
-ragas>=0.1.0
-llama-index>=0.10.0
-unstructured>=0.13.0
-spacy>=3.7.0
 structlog>=24.1.0
-PyJWT[crypto]>=2.8.0

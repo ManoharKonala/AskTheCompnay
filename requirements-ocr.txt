@@ -1,0 +1,5 @@
+# Optional heavy OCR/PDF extra packages for scanned documents
+paddlepaddle>=2.5.0
+paddleocr>=2.7.0
+pypdf>=4.1.0
+pypdfium2>=4.27.0
