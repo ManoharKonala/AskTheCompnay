@@ -37,3 +37,21 @@ def test_empty_context(mocker):
     
     assert "could not find any relevant information" in answer
     assert citations == []
+
+
+def test_llm_service_raises_typed_error_on_outage(mocker, monkeypatch):
+    import pytest
+    import requests
+    from config import Config
+    from src.retrieval.llm import LLMServiceError
+
+    mocker.patch("requests.post", side_effect=requests.ConnectionError("connection refused"))
+    service = LLMService()
+
+    monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
+    with pytest.raises(LLMServiceError):
+        service.generate("hello", "sys")
+
+    monkeypatch.setattr(Config, "INFERENCE_BACKEND", "vllm")
+    with pytest.raises(LLMServiceError):
+        service.generate("hello", "sys")

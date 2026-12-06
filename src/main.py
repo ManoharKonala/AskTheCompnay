@@ -53,7 +53,7 @@ from src.auth.oidc import verify_oidc_token
 from src.ingestion.parsers import validate_allowed_groups
 from src.ingestion.pipeline import IngestionPipeline, SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
 from src.retrieval.search import SearchService
-from src.retrieval.llm import LLMService
+from src.retrieval.llm import LLMService, LLMServiceError
 from src.celery_app import ingest_file_task
 
 # ==========================================
@@ -633,10 +633,16 @@ async def query_rag(
         )
         
     # 2. Hybrid Search with Vector ACL Filtering (Dense + Sparse + BGE-Reranker)
-    retrieved_chunks = await run_in_threadpool(search.search, query_text, user_groups, 5)
-    
     # 3. LLM Synthesis with Citation Validation & Confidence Gate
-    answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
+    try:
+        retrieved_chunks = await run_in_threadpool(search.search, query_text, user_groups, 5)
+        answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
+    except LLMServiceError as exc:
+        logger.error(f"LLM backend unavailable during /query: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM service is currently unavailable. Please try again later.",
+        ) from exc
     
     # 4. Cache Response in Redis only when retrieval succeeded and answer was not refused
     if retrieved_chunks and citations and retrieved_chunks[0].get("rerank_score", 0.0) >= -3.0:

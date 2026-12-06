@@ -22,6 +22,11 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+
+class LLMServiceError(RuntimeError):
+    """Raised when the configured LLM inference backend fails or is unreachable."""
+
+
 class LLMService:
     def __init__(self):
         self.ollama_url = f"{Config.OLLAMA_HOST}/api/generate"
@@ -60,7 +65,9 @@ class LLMService:
             return result
         except Exception as e:
             logger.error(f"vLLM API call failed: {e}")
-            return f"Error: Unable to reach vLLM service at {Config.VLLM_API_URL}. Details: {e}"
+            raise LLMServiceError(
+                f"Unable to reach vLLM service at {Config.VLLM_API_URL}: {e}"
+            ) from e
 
     @observe(as_type="generation")
     def call_ollama(self, prompt: str, system_prompt: str) -> str:
@@ -85,7 +92,9 @@ class LLMService:
             return result
         except Exception as e:
             logger.error(f"Ollama API call failed: {e}")
-            return f"Error: Unable to reach the LLM service at {Config.OLLAMA_HOST}. Make sure Ollama is running and the model {Config.MODEL_NAME} is pulled."
+            raise LLMServiceError(
+                f"Unable to reach the LLM service at {Config.OLLAMA_HOST}: {e}"
+            ) from e
 
     def generate(self, prompt: str, system_prompt: str) -> str:
         """Unified LLM generation routing to configured backend (Ollama or vLLM)."""

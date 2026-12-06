@@ -469,3 +469,37 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
     assert "NEXT_PUBLIC_DEMO_MODE" in login_src
     assert 'setItem("atc_token"' not in api_src
     assert 'getItem("atc_token"' not in api_src
+
+
+def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeypatch):
+    import requests
+    from config import Config
+    from src.main import app, get_llm_service, get_search_service
+    from src.retrieval.llm import LLMService
+
+    admin_headers = _bootstrap_admin_headers(client)
+
+    mock_search = MagicMock()
+    mock_search.semantic_cache_lookup.return_value = None
+    mock_search.search.return_value = [
+        {"id": 1, "filename": "policy.md", "source_type": "confluence", "text": "Policy details", "allowed_groups": ["Public"], "rerank_score": 2.0}
+    ]
+
+    monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
+    monkeypatch.setattr("requests.post", lambda *a, **kw: (_ for _ in ()).throw(requests.ConnectionError("down")))
+
+    real_llm = LLMService()
+    app.dependency_overrides[get_search_service] = lambda: mock_search
+    app.dependency_overrides[get_llm_service] = lambda: real_llm
+    try:
+        res = client.post(
+            "/query",
+            json={"query": "What is the policy?"},
+            headers=admin_headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_search_service, None)
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert res.status_code in (502, 503)
+    mock_search.semantic_cache_set.assert_not_called()
