@@ -101,16 +101,18 @@ class IngestionPipeline:
 
     def get_sparse_vector(self, lexical_weights: dict) -> rest.SparseVector:
         """Convert lexical weights from BGE-M3 into a Qdrant SparseVector."""
-        indices = []
-        values = []
+        aggregated: Dict[int, float] = {}
         for token, weight in lexical_weights.items():
             idx = self.hash_token(str(token))
-            indices.append(idx)
-            values.append(float(weight))
-            
+            w = float(weight)
+            if idx in aggregated:
+                aggregated[idx] = max(aggregated[idx], w)
+            else:
+                aggregated[idx] = w
+
         # Qdrant requires sparse vector indices to be unique and sorted
-        if indices:
-            sorted_pairs = sorted(zip(indices, values))
+        if aggregated:
+            sorted_pairs = sorted(aggregated.items())
             indices, values = zip(*sorted_pairs)
             return rest.SparseVector(indices=list(indices), values=list(values))
         return rest.SparseVector(indices=[], values=[])

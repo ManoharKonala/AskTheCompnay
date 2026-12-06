@@ -268,3 +268,14 @@ def test_f009_lsh_redis_url_parsing_and_version_reupload(tmp_path, monkeypatch):
         assert db.query(Document).filter(Document.filename == "policy_copy.md").count() == 0
     finally:
         db.close()
+
+
+def test_f010_sparse_vector_aggregates_hash_collisions(monkeypatch):
+    from src.ingestion.pipeline import IngestionPipeline
+
+    pipeline = IngestionPipeline.__new__(IngestionPipeline)
+    monkeypatch.setattr(pipeline, "hash_token", lambda tok: 42 if tok in ("tok_a", "tok_b") else 7)
+    vec = pipeline.get_sparse_vector({"tok_a": 0.3, "tok_b": 0.8, "tok_c": 0.5})
+    assert vec.indices == [7, 42]
+    assert vec.values == [0.5, 0.8]
+    assert len(vec.indices) == len(set(vec.indices))
