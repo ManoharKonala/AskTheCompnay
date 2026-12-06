@@ -419,3 +419,53 @@ def test_f013_refuses_default_or_missing_secrets_in_production(monkeypatch):
     monkeypatch.setattr(Config, "MINIO_SECRET_KEY", "minioadmin")
     with pytest.raises(RuntimeError):
         Config.validate_runtime_secrets()
+
+
+def test_f014_cookie_auth_csrf_guard_and_logout(client):
+    # Login sets HttpOnly cookie and keeps Bearer response
+    login_res = client.post(
+        "/auth/token",
+        data={"username": "bootstrap_admin", "password": "BootstrapPass123!"},
+    )
+    assert login_res.status_code == 200
+    set_cookie = login_res.headers.get("set-cookie", "")
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=lax" in set_cookie or "samesite=lax" in set_cookie.lower()
+
+    # Cookie works on GET without Authorization header
+    assert client.get("/auth/me").status_code == 200
+    assert client.get("/admin/logs").status_code == 200
+
+    # Cookie-authenticated mutating request WITHOUT CSRF custom header must be blocked (403)
+    res_no_csrf = client.put("/admin/users/bootstrap_admin/groups", json={"groups": ["admin", "Public"]})
+    assert res_no_csrf.status_code == 403
+
+    # Cookie-authenticated mutating request WITH custom CSRF header succeeds
+    res_with_csrf = client.put(
+        "/admin/users/bootstrap_admin/groups",
+        json={"groups": ["admin", "Public"]},
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    )
+    assert res_with_csrf.status_code == 200
+
+    # Logout clears cookie
+    logout_res = client.post("/auth/logout", headers={"X-Requested-With": "XMLHttpRequest"})
+    assert logout_res.status_code == 200
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(project_root):
+    import os
+
+    login_path = os.path.join(project_root, "frontend", "src", "app", "login", "page.tsx")
+    api_path = os.path.join(project_root, "frontend", "src", "lib", "api.ts")
+    with open(login_path, "r", encoding="utf-8") as f:
+        login_src = f.read()
+    with open(api_path, "r", encoding="utf-8") as f:
+        api_src = f.read()
+
+    for secret in ("guest123", "hr123", "manager123", "admin123"):
+        assert secret not in login_src
+    assert "NEXT_PUBLIC_DEMO_MODE" in login_src
+    assert 'setItem("atc_token"' not in api_src
+    assert 'getItem("atc_token"' not in api_src

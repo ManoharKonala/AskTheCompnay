@@ -123,10 +123,16 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # ==========================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=Config.CORS_ORIGINS,
+    allow_origins=[origin for origin in Config.CORS_ORIGINS if origin != "*"],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Requested-With",
+        "X-CSRF-Check",
+        "X-Request-ID",
+    ],
 )
 
 # ==========================================
@@ -245,27 +251,63 @@ def _sanitize_filename(raw_name: Optional[str]) -> str:
     return sanitized
 
 
-def get_current_user_payload(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
-    if Config.AUTH_MODE == "oidc":
-        payload = verify_oidc_token(token)
-    else:
-        payload = decode_access_token(token)
+def _verify_csrf_for_cookie(request: Request) -> None:
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        has_custom_header = (
+            request.headers.get("X-Requested-With") == "XMLHttpRequest"
+            or request.headers.get("X-CSRF-Check") == "1"
+        )
+        if not has_custom_header:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing CSRF guard header for cookie-authenticated request",
+            )
 
+
+def _decode_token_payload(token: str) -> Dict[str, Any]:
+    if Config.AUTH_MODE == "oidc":
+        return verify_oidc_token(token)
+    return decode_access_token(token)
+
+
+def get_current_user_payload(
+    request: Request,
+    token: Optional[str] = Depends(oauth2_scheme_optional),
+) -> Dict[str, Any]:
+    used_cookie = False
+    auth_token = token
+    if not auth_token:
+        auth_token = request.cookies.get(Config.AUTH_COOKIE_NAME)
+        used_cookie = bool(auth_token)
+
+    if not auth_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials or token expired",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    payload = _decode_token_payload(auth_token)
     if not payload or not payload.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials or token expired",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if used_cookie:
+        _verify_csrf_for_cookie(request)
+
     return payload
 
 
 def get_optional_user_payload(
+    request: Request,
     token: Optional[str] = Depends(oauth2_scheme_optional),
 ) -> Optional[Dict[str, Any]]:
-    if not token:
+    if not token and not request.cookies.get(Config.AUTH_COOKIE_NAME):
         return None
-    return get_current_user_payload(token)
+    return get_current_user_payload(request, token)
 
 # ==========================================
 # Authentication Routes
@@ -310,7 +352,12 @@ def register(
 
 @app.post("/auth/token", tags=["Authentication"])
 @limiter.limit("10/minute")
-def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+def login(
+    request: Request,
+    response: Response,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
     if Config.AUTH_MODE == "oidc":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -327,7 +374,38 @@ def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db
     access_token = create_access_token(
         data={"sub": user.username, "groups": user.groups}
     )
+    response.set_cookie(
+        key=Config.AUTH_COOKIE_NAME,
+        value=access_token,
+        httponly=True,
+        secure=Config.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+        max_age=60 * 60 * 24,
+    )
     return {"access_token": access_token, "token_type": "bearer", "groups": user.groups}
+
+
+@app.post("/auth/logout", tags=["Authentication"])
+def logout(
+    request: Request,
+    response: Response,
+    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+):
+    response.delete_cookie(
+        key=Config.AUTH_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+    )
+    return {"message": "Logged out"}
+
+
+@app.get("/auth/me", tags=["Authentication"])
+def get_current_session(user_payload: Dict[str, Any] = Depends(get_current_user_payload)):
+    return {
+        "username": user_payload.get("sub"),
+        "groups": user_payload.get("groups", ["Public"]),
+    }
 
 @app.put("/admin/users/{username}/groups", status_code=status.HTTP_200_OK, tags=["Administration"])
 def update_user_groups(

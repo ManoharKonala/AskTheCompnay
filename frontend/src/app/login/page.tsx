@@ -1,8 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { loginUser, setStoredSession, clearStoredSession, API_URL } from "@/lib/api";
+import { loginUser, logoutUser, setStoredSession } from "@/lib/api";
 import { useRouter } from "next/navigation";
+
+const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -17,7 +19,6 @@ export default function LoginPage() {
       title: "Guest User",
       desc: "Simulates unprivileged public access. Cannot view HR payroll or management plans.",
       user: "guest",
-      pass: "guest123",
       groups: ["Public"],
       badge: "bg-slate-800 text-slate-300",
     },
@@ -25,7 +26,6 @@ export default function LoginPage() {
       title: "HR Specialist",
       desc: "Simulates HR personnel. Can view employee salary spreadsheets and compensation policies.",
       user: "hr_staff",
-      pass: "hr123",
       groups: ["HR", "Public"],
       badge: "bg-emerald-950 text-emerald-300 border border-emerald-800",
     },
@@ -33,7 +33,6 @@ export default function LoginPage() {
       title: "Engineering Manager",
       desc: "Simulates management role. Can query strategic documents and team Slack archives.",
       user: "manager",
-      pass: "manager123",
       groups: ["Management", "Public"],
       badge: "bg-purple-950 text-purple-300 border border-purple-800",
     },
@@ -41,8 +40,7 @@ export default function LoginPage() {
       title: "System Administrator",
       desc: "Full administrative access. Can view audit logs, trigger seed ingestion, and manage DLQ.",
       user: "admin",
-      pass: "admin123",
-      groups: ["HR", "Management", "Engineering", "admin", "Public"],
+      groups: ["admin", "Public"],
       badge: "bg-blue-950 text-blue-300 border border-blue-800",
     },
   ];
@@ -55,7 +53,7 @@ export default function LoginPage() {
     setError(null);
     try {
       const data = await loginUser(username, password);
-      setStoredSession(data.access_token, username, data.groups || ["Public"]);
+      setStoredSession(username, data.groups || ["Public"]);
       setSuccess(`Logged in as ${username}`);
       setTimeout(() => router.push("/"), 800);
     } catch (err: any) {
@@ -65,23 +63,15 @@ export default function LoginPage() {
     }
   };
 
-  const handleQuickRole = async (role: typeof demoRoles[0]) => {
-    setLoading(true);
+  const handleSelectDemoRole = (role: typeof demoRoles[0]) => {
+    setUsername(role.user);
+    setPassword("");
     setError(null);
-    try {
-      const data = await loginUser(role.user, role.pass);
-      setStoredSession(data.access_token, role.user, data.groups || role.groups);
-      setSuccess(`Switched to role: ${role.title} (${role.user})`);
-      setTimeout(() => router.push("/"), 700);
-    } catch (err: any) {
-      setError(err.message || "Failed to switch role");
-    } finally {
-      setLoading(false);
-    }
+    setSuccess(`Selected '${role.user}'. Enter the configured password below to sign in.`);
   };
 
-  const handleLogout = () => {
-    clearStoredSession();
+  const handleLogout = async () => {
+    await logoutUser();
     setSuccess("Logged out successfully");
   };
 
@@ -106,49 +96,51 @@ export default function LoginPage() {
         </div>
       )}
 
-      {/* Quick Role Switcher Grid */}
-      <div>
-        <h2 className="text-sm font-semibold text-slate-300 uppercase tracking-wider mb-4">
-          ⚡ 1-Click Role Simulation (ACL Verification)
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {demoRoles.map((role) => (
-            <div
-              key={role.user}
-              className="glass-panel rounded-2xl p-5 flex flex-col justify-between space-y-4 card-glow transition border border-slate-800"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <h3 className="font-bold text-white text-base">{role.title}</h3>
-                  <span className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium ${role.badge}`}>
-                    {role.user}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 leading-relaxed">{role.desc}</p>
-                <div className="mt-3 flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[11px] text-slate-500">Groups:</span>
-                  {role.groups.map((g) => (
-                    <span
-                      key={g}
-                      className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-800 text-slate-300 border border-slate-700"
-                    >
-                      {g}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <button
-                onClick={() => handleQuickRole(role)}
-                disabled={loading}
-                className="w-full py-2 px-4 rounded-xl bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white font-medium text-xs transition duration-200 border border-slate-700 hover:border-blue-500 disabled:opacity-50"
+      {/* Quick Role Switcher Grid (Dev/Demo Mode Only, No Embedded Passwords) */}
+      {DEMO_MODE && (
+        <div>
+          <h2 className="text-sm font-semibold text-slate-300 uppercase tracking-wider mb-4">
+            ⚡ Demo Role Selector (ACL Verification)
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {demoRoles.map((role) => (
+              <div
+                key={role.user}
+                className="glass-panel rounded-2xl p-5 flex flex-col justify-between space-y-4 card-glow transition border border-slate-800"
               >
-                Log In as {role.title} →
-              </button>
-            </div>
-          ))}
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <h3 className="font-bold text-white text-base">{role.title}</h3>
+                    <span className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium ${role.badge}`}>
+                      {role.user}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">{role.desc}</p>
+                  <div className="mt-3 flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11px] text-slate-500">Groups:</span>
+                    {role.groups.map((g) => (
+                      <span
+                        key={g}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-800 text-slate-300 border border-slate-700"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  onClick={() => handleSelectDemoRole(role)}
+                  disabled={loading}
+                  className="w-full py-2 px-4 rounded-xl bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white font-medium text-xs transition duration-200 border border-slate-700 hover:border-blue-500 disabled:opacity-50"
+                >
+                  Prefill {role.title} →
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Direct Login Form & OIDC SSO */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-slate-800">

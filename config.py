@@ -49,6 +49,10 @@ class Config:
     # Authentication Mode: "local" (JWT) or "oidc" (Keycloak/Okta)
     AUTH_MODE = os.getenv("AUTH_MODE", "local").lower()
     JWT_SECRET = os.getenv("JWT_SECRET", "")
+    AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "atc_access_token")
+    COOKIE_SECURE = os.getenv(
+        "COOKIE_SECURE", "true" if APP_ENV != "dev" else "false"
+    ).lower() == "true"
     OIDC_ISSUER_URL = os.getenv("OIDC_ISSUER_URL", "http://localhost:8080/realms/askthecompany")
     OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "askthecompany-app")
     OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", None)
@@ -88,6 +92,8 @@ class Config:
             errors.append("MINIO_SECRET_KEY")
         if not cls.BOOTSTRAP_ADMIN_USER or not cls.BOOTSTRAP_ADMIN_PASSWORD or cls.BOOTSTRAP_ADMIN_PASSWORD in cls._INSECURE_DEFAULTS:
             errors.append("BOOTSTRAP_ADMIN_USER/BOOTSTRAP_ADMIN_PASSWORD")
+        if "*" in cls.CORS_ORIGINS:
+            errors.append("CORS_ORIGINS (wildcard '*' disallowed with credentials)")
 
         if errors:
             raise RuntimeError(

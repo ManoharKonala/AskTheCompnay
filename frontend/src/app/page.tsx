@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { queryRAG, getStoredToken, getStoredUser, QueryResponse, RetrievedChunk } from "@/lib/api";
+import { queryRAG, fetchCurrentUser, getStoredUser, QueryResponse, RetrievedChunk } from "@/lib/api";
 import Link from "next/link";
 
 export default function SearchPage() {
@@ -10,27 +10,26 @@ export default function SearchPage() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<QueryResponse | null>(null);
   const [user, setUser] = useState<{ username: string; groups: string[] } | null>(null);
-  const [token, setToken] = useState<string | null>(null);
 
   useEffect(() => {
-    const t = getStoredToken();
-    const u = getStoredUser();
-    setToken(t);
-    setUser(u);
+    setUser(getStoredUser());
+    fetchCurrentUser().then((u) => {
+      if (u) setUser(u);
+    });
   }, []);
 
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!query.trim()) return;
-    if (!token) {
-      setError("Please log in or select a demo role first.");
+    if (!user) {
+      setError("Please log in first.");
       return;
     }
 
     setLoading(true);
     setError(null);
     try {
-      const data = await queryRAG(query, token);
+      const data = await queryRAG(query);
       setResult(data);
     } catch (err: any) {
       setError(err.message || "Search failed");

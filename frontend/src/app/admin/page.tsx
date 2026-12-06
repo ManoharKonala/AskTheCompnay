@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import {
-  getStoredToken,
+  fetchCurrentUser,
   triggerSeedIngest,
   uploadAndIngest,
   fetchAuditLogs,
@@ -13,7 +13,7 @@ import {
 } from "@/lib/api";
 
 export default function AdminPage() {
-  const [token, setToken] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
   const [activeTab, setActiveTab] = useState<"ingest" | "dlq" | "audit">("ingest");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
@@ -38,14 +38,15 @@ export default function AdminPage() {
   const [auditTotal, setAuditTotal] = useState(0);
 
   useEffect(() => {
-    const t = getStoredToken();
-    setToken(t);
+    fetchCurrentUser().then((u) => {
+      setAuthenticated(Boolean(u));
+    });
   }, []);
 
   const loadDLQ = async () => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      const data = await fetchDLQRecords(token);
+      const data = await fetchDLQRecords();
       setDlqRecords(data.records || []);
       setDlqTotal(data.total || 0);
     } catch (err: any) {
@@ -54,9 +55,9 @@ export default function AdminPage() {
   };
 
   const loadAuditLogs = async () => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      const data = await fetchAuditLogs(token);
+      const data = await fetchAuditLogs();
       setAuditLogs(data.logs || []);
       setAuditTotal(data.total || 0);
     } catch (err: any) {
@@ -65,21 +66,21 @@ export default function AdminPage() {
   };
 
   useEffect(() => {
-    if (token) {
+    if (authenticated) {
       if (activeTab === "dlq") loadDLQ();
       if (activeTab === "audit") loadAuditLogs();
     }
-  }, [activeTab, token]);
+  }, [activeTab, authenticated]);
 
   const handleSeedIngest = async () => {
-    if (!token) {
+    if (!authenticated) {
       setMessage({ type: "error", text: "Please log in with admin privileges first." });
       return;
     }
     setLoading(true);
     setMessage(null);
     try {
-      const res = await triggerSeedIngest(token);
+      const res = await triggerSeedIngest();
       setMessage({ type: "success", text: res.message || "Seed ingestion triggered!" });
     } catch (err: any) {
       setMessage({ type: "error", text: err.message || "Seed ingestion failed." });
@@ -90,7 +91,7 @@ export default function AdminPage() {
 
   const handleFileUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) {
+    if (!authenticated) {
       setMessage({ type: "error", text: "Please log in with admin privileges first." });
       return;
     }
@@ -106,7 +107,7 @@ export default function AdminPage() {
     setLoading(true);
     setMessage(null);
     try {
-      const res = await uploadAndIngest(selectedFile, selectedGroups, token);
+      const res = await uploadAndIngest(selectedFile, selectedGroups);
       setMessage({ type: "success", text: `Uploaded ${selectedFile.name} (${selectedGroups.join(", ")}). Celery task: ${res.task}` });
       setSelectedFile(null);
       setSelectedGroups([]);
@@ -118,9 +119,9 @@ export default function AdminPage() {
   };
 
   const handleRetryDLQ = async (id: number) => {
-    if (!token) return;
+    if (!authenticated) return;
     try {
-      await retryDLQTask(id, token);
+      await retryDLQTask(id);
       setMessage({ type: "success", text: `Task ${id} re-dispatched to Celery worker.` });
       loadDLQ();
     } catch (err: any) {
