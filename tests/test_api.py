@@ -503,3 +503,48 @@ def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeyp
 
     assert res.status_code in (502, 503)
     mock_search.semantic_cache_set.assert_not_called()
+
+
+def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch):
+    import inspect
+    import src.db.connection as db_conn
+    from src.main import app, get_llm_service, get_search_service, query_rag
+
+    assert "db" not in inspect.signature(query_rag).parameters
+
+    admin_headers = _bootstrap_admin_headers(client)
+    mock_search = MagicMock()
+    mock_search.semantic_cache_lookup.return_value = None
+    mock_search.search.return_value = [
+        {"id": 1, "filename": "policy.md", "source_type": "confluence", "text": "Details", "allowed_groups": ["Public"], "rerank_score": 2.0}
+    ]
+    mock_llm = MagicMock()
+    mock_llm.generate_answer.return_value = ("Answer [Source: policy.md]", ["policy.md"])
+
+    opened_closed = []
+    orig_session_local = db_conn.SessionLocal
+
+    def _tracked_session_local():
+        sess = orig_session_local()
+        orig_close = sess.close
+
+        def _tracked_close():
+            opened_closed.append("closed")
+            return orig_close()
+
+        opened_closed.append("opened")
+        sess.close = _tracked_close
+        return sess
+
+    monkeypatch.setattr(db_conn, "SessionLocal", _tracked_session_local)
+    app.dependency_overrides[get_search_service] = lambda: mock_search
+    app.dependency_overrides[get_llm_service] = lambda: mock_llm
+    try:
+        res = client.post("/query", json={"query": "hello"}, headers=admin_headers)
+    finally:
+        app.dependency_overrides.pop(get_search_service, None)
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert res.status_code == 200
+    assert "opened" in opened_closed
+    assert "closed" in opened_closed

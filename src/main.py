@@ -600,7 +600,6 @@ async def query_rag(
     request: Request,
     query_req: QueryRequest,
     user_payload: Dict[str, Any] = Depends(get_current_user_payload),
-    db: Session = Depends(get_db),
     search: SearchService = Depends(get_search_service),
     llm: LLMService = Depends(get_llm_service)
 ):
@@ -612,16 +611,20 @@ async def query_rag(
     cached_answer = await run_in_threadpool(search.semantic_cache_lookup, query_text, user_groups)
     if cached_answer:
         def _record_cache_audit():
-            user_obj = db.query(User).filter(User.username == username).first()
-            user_id = user_obj.id if user_obj else None
-            audit_log = AuditLog(
-                user_id=user_id,
-                query=query_text,
-                response=cached_answer,
-                retrieved_chunks={"source": "semantic_cache"}
-            )
-            db.add(audit_log)
-            db.commit()
+            thread_db = db_connection.SessionLocal()
+            try:
+                user_obj = thread_db.query(User).filter(User.username == username).first()
+                user_id = user_obj.id if user_obj else None
+                audit_log = AuditLog(
+                    user_id=user_id,
+                    query=query_text,
+                    response=cached_answer,
+                    retrieved_chunks={"source": "semantic_cache"}
+                )
+                thread_db.add(audit_log)
+                thread_db.commit()
+            finally:
+                thread_db.close()
 
         await run_in_threadpool(_record_cache_audit)
         
@@ -649,29 +652,33 @@ async def query_rag(
         effective_groups = sorted(set(user_groups) | {"Public"})
         await run_in_threadpool(search.semantic_cache_set, query_text, answer, effective_groups)
     
-    # 5. Persist Audit Log in Postgres (non-blocking)
+    # 5. Persist Audit Log in Postgres (dedicated thread-local Session per worker)
     def _record_query_audit():
-        user_obj = db.query(User).filter(User.username == username).first()
-        user_id = user_obj.id if user_obj else None
-        
-        retrieved_metadata = [
-            {
-                "chunk_id": chunk.get("id"),
-                "filename": chunk.get("filename"),
-                "source_type": chunk.get("source_type"),
-                "allowed_groups": chunk.get("allowed_groups"),
-                "rerank_score": chunk.get("rerank_score")
-            } for chunk in retrieved_chunks
-        ]
-        
-        audit_log = AuditLog(
-            user_id=user_id,
-            query=query_text,
-            response=answer,
-            retrieved_chunks=retrieved_metadata
-        )
-        db.add(audit_log)
-        db.commit()
+        thread_db = db_connection.SessionLocal()
+        try:
+            user_obj = thread_db.query(User).filter(User.username == username).first()
+            user_id = user_obj.id if user_obj else None
+            
+            retrieved_metadata = [
+                {
+                    "chunk_id": chunk.get("id"),
+                    "filename": chunk.get("filename"),
+                    "source_type": chunk.get("source_type"),
+                    "allowed_groups": chunk.get("allowed_groups"),
+                    "rerank_score": chunk.get("rerank_score")
+                } for chunk in retrieved_chunks
+            ]
+            
+            audit_log = AuditLog(
+                user_id=user_id,
+                query=query_text,
+                response=answer,
+                retrieved_chunks=retrieved_metadata
+            )
+            thread_db.add(audit_log)
+            thread_db.commit()
+        finally:
+            thread_db.close()
 
     await run_in_threadpool(_record_query_audit)
     
