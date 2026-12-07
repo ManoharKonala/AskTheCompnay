@@ -1,7 +1,10 @@
 import os
+
 import pytest
-from src.ingestion.parsers import ConfluenceParser, SlackParser, BaseParser
-from src.auth.jwt import get_password_hash, verify_password, create_access_token, decode_access_token
+
+from src.auth.jwt import create_access_token, decode_access_token, get_password_hash, verify_password
+from src.ingestion.parsers import BaseParser, ConfluenceParser, SlackParser
+
 
 def test_confluence_parser(project_root):
     parser = ConfluenceParser()
@@ -52,13 +55,13 @@ def test_acl_validation_rejects_empty_and_unknown_groups(project_root):
 def test_jwt_auth():
     password = "secure_password_123"
     hashed = get_password_hash(password)
-    
+
     assert verify_password(password, hashed), "Password verification failed"
     assert not verify_password("wrong_password", hashed), "Incorrect password verified successfully"
-    
+
     data = {"sub": "john_doe", "groups": ["HR"]}
     token = create_access_token(data)
-    
+
     decoded = decode_access_token(token)
     assert decoded.get("sub") == "john_doe", "Sub mismatch"
     assert decoded.get("groups") == ["HR"], "Groups mismatch"
@@ -80,8 +83,8 @@ def test_presidio_redacts_pii_and_fails_closed(monkeypatch):
 
 
 def test_presidio_refuses_start_when_model_missing(mocker):
-    from src.ingestion.parsers import init_presidio
     from src.celery_app import init_worker_pipeline
+    from src.ingestion.parsers import init_presidio
 
     with pytest.raises(RuntimeError):
         init_presidio(model_name="nonexistent_spacy_model_xyz", force_reload=True)
@@ -116,12 +119,14 @@ def test_f015_streamlit_escapes_script_payload():
 
 def test_f007_corrupt_file_raises_and_writes_dlq(tmp_path, monkeypatch):
     from unittest.mock import MagicMock, patch
+
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+
+    import src.celery_app as celery_mod
     from src.db.models import Base, FailedIngestion
     from src.ingestion.parsers import PDFParser
     from src.ingestion.pipeline import IngestionPipeline
-    import src.celery_app as celery_mod
 
     corrupt_pdf = tmp_path / "corrupt.pdf"
     corrupt_pdf.write_bytes(b"%PDF-corrupt-garbage")
@@ -170,6 +175,7 @@ def test_f007_corrupt_file_raises_and_writes_dlq(tmp_path, monkeypatch):
 
 def test_f012_alembic_upgrade_head_creates_schema(tmp_path, monkeypatch):
     from sqlalchemy import create_engine, inspect
+
     import src.db.connection as db_conn
 
     db_path = tmp_path / "alembic_test.db"

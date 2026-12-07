@@ -32,8 +32,8 @@ def project_root():
 @pytest.fixture(autouse=True)
 def init_test_db(monkeypatch):
     """Bind app DB engine/SessionLocal to in-memory SQLite and reset tables per test."""
-    from config import Config
     import src.db.connection as db_conn
+    from config import Config
     from src.db.models import Base
 
     monkeypatch.setattr(db_conn, "engine", engine)
@@ -139,7 +139,7 @@ def mock_celery(request):
 class MockFixture:
     def __init__(self):
         self._patches = []
-    
+
     def patch(self, *args, **kwargs):
         p = patch(*args, **kwargs)
         mock_obj = p.start()

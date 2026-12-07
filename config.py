@@ -1,8 +1,9 @@
 import os
-from dotenv import load_dotenv
 
 # Disable Hugging Face symlinks on Windows to prevent WinError 1314 privilege error
 import huggingface_hub.file_download
+from dotenv import load_dotenv
+
 huggingface_hub.file_download.are_symlinks_supported = lambda *args, **kwargs: False
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 load_dotenv()
@@ -60,7 +61,11 @@ class Config:
 
     # CORS Origins for Next.js and Streamlit
     CORS_ORIGINS = [
-        origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8501").split(",") if origin.strip()
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8501"
+        ).split(",")
+        if origin.strip()
     ]
 
     _INSECURE_DEFAULTS = {
@@ -91,12 +96,14 @@ class Config:
             errors.append("MINIO_ACCESS_KEY")
         if not cls.MINIO_SECRET_KEY or cls.MINIO_SECRET_KEY in cls._INSECURE_DEFAULTS:
             errors.append("MINIO_SECRET_KEY")
-        if not cls.BOOTSTRAP_ADMIN_USER or not cls.BOOTSTRAP_ADMIN_PASSWORD or cls.BOOTSTRAP_ADMIN_PASSWORD in cls._INSECURE_DEFAULTS:
+        admin_password = cls.BOOTSTRAP_ADMIN_PASSWORD
+        if not cls.BOOTSTRAP_ADMIN_USER or not admin_password or admin_password in cls._INSECURE_DEFAULTS:
             errors.append("BOOTSTRAP_ADMIN_USER/BOOTSTRAP_ADMIN_PASSWORD")
         if "*" in cls.CORS_ORIGINS:
             errors.append("CORS_ORIGINS (wildcard '*' disallowed with credentials)")
 
         if errors:
             raise RuntimeError(
-                f"Refusing to start in APP_ENV='{cls.APP_ENV}' with missing or insecure default credentials: {', '.join(errors)}"
+                f"Refusing to start in APP_ENV='{cls.APP_ENV}' with missing or insecure default "
+                f"credentials: {', '.join(errors)}"
             )

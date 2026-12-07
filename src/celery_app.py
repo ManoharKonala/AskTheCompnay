@@ -1,9 +1,10 @@
-from typing import List, Optional
+import logging
+
 from celery import Celery
 from celery.signals import worker_init
+
 from config import Config
 from src.ingestion.parsers import validate_allowed_groups
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +51,19 @@ def ingest_file_task(
     self,
     filepath: str,
     source_type: str,
-    allowed_groups: Optional[List[str]] = None,
+    allowed_groups: list[str] | None = None,
 ):
     global _pipeline
     validated_groups = validate_allowed_groups(allowed_groups)
     logger.info(f"Starting async ingestion for {filepath} (attempt {self.request.retries + 1}/{self.max_retries + 1})")
     from src.db.connection import SessionLocal
     from src.db.models import FailedIngestion
-    
+
     # Lazy-init fallback if signal didn't fire (e.g., eager mode in tests)
     if _pipeline is None:
         from src.ingestion.pipeline import IngestionPipeline
         _pipeline = IngestionPipeline()
-    
+
     db = SessionLocal()
     try:
         _pipeline.ingest_file(db, filepath, source_type, allowed_groups=validated_groups)

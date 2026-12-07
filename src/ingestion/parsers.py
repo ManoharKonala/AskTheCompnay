@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import spacy
 from presidio_analyzer import AnalyzerEngine
@@ -16,12 +16,12 @@ from config import Config
 logger = logging.getLogger(__name__)
 
 
-def validate_allowed_groups(groups: Optional[List[str]]) -> List[str]:
+def validate_allowed_groups(groups: list[str] | None) -> list[str]:
     """Validate explicit ACL groups against Config.KNOWN_ACL_GROUPS. Never defaults to Public."""
     if not groups:
         raise ValueError("allowed_groups is required and must contain at least one valid group.")
 
-    cleaned: List[str] = []
+    cleaned: list[str] = []
     for item in groups:
         if not isinstance(item, str):
             raise ValueError("allowed_groups entries must be strings.")
@@ -49,14 +49,14 @@ def validate_allowed_groups(groups: Optional[List[str]]) -> List[str]:
 
 DEFAULT_SPACY_MODEL = os.getenv("PRESIDIO_SPACY_MODEL", "en_core_web_sm")
 
-_analyzer: Optional[AnalyzerEngine] = None
-_anonymizer: Optional[AnonymizerEngine] = None
-_loaded_model: Optional[str] = None
+_analyzer: AnalyzerEngine | None = None
+_anonymizer: AnonymizerEngine | None = None
+_loaded_model: str | None = None
 
 
 def init_presidio(
     model_name: str = DEFAULT_SPACY_MODEL, force_reload: bool = False
-) -> Tuple[AnalyzerEngine, AnonymizerEngine]:
+) -> tuple[AnalyzerEngine, AnonymizerEngine]:
     """Initialize Presidio AnalyzerEngine/AnonymizerEngine fail-closed using a baked-in spaCy model."""
     global _analyzer, _anonymizer, _loaded_model
     if not force_reload and _analyzer is not None and _anonymizer is not None and _loaded_model == model_name:
@@ -92,7 +92,7 @@ class BaseParser:
             return text
         if self.analyzer is None or self.anonymizer is None:
             raise RuntimeError("Presidio PII redaction engine is not initialized.")
-        results = self.analyzer.analyze(
+        results: list[Any] = self.analyzer.analyze(
             text=text,
             entities=["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"],
             language="en",
@@ -100,14 +100,14 @@ class BaseParser:
         anonymized = self.anonymizer.anonymize(text=text, analyzer_results=results)
         return anonymized.text
 
-    def parse(self, filepath: str, allowed_groups: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         raise NotImplementedError
 
 
 class ConfluenceParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, encoding="utf-8") as f:
             content = f.read()
 
         pattern = r"(?=(?:^|\n)#+\s+)"
@@ -135,9 +135,9 @@ class ConfluenceParser(BaseParser):
 
 
 class SlackParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, encoding="utf-8") as f:
             messages = json.load(f)
 
         if not isinstance(messages, list):
@@ -146,7 +146,7 @@ class SlackParser(BaseParser):
         messages.sort(key=lambda x: float(x.get("ts", 0)))
 
         threads = []
-        current_thread = []
+        current_thread: list[tuple[Any, Any]] = []
         last_ts = 0.0
 
         for msg in messages:
@@ -187,7 +187,7 @@ class SlackParser(BaseParser):
 
 
 class ExcelCSVParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         try:
             elements = partition(filename=filepath)
@@ -210,7 +210,7 @@ class ExcelCSVParser(BaseParser):
 
 
 class PDFParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         try:
             # Unstructured handles OCR automatically via Tesseract/Paddle if installed

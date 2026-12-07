@@ -2,13 +2,16 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, master, develop ]
+    branches: [main, master, develop, "remediation/**"]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
+
+permissions:
+  contents: read
 
 jobs:
-  lint-and-typecheck:
-    name: Code Quality & Linting
+  backend-quality:
+    name: Backend lint, types and security
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -19,15 +22,28 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements.lock
 
-      - name: Install Linting Tools
+      # The lockfile has no CUDA packages, so install the CPU build of torch first;
+      # it satisfies the torch pin in requirements.lock.
+      - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff pytest
+          pip install "torch==$(grep -E '^torch==' requirements.lock | cut -d= -f3)" --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.lock
+          pip install -r requirements-dev.txt
 
-      - name: Run Ruff Linter
-        run: |
-          ruff check src/ tests/ --select E,F --ignore E501,E402,F401,F841,B008
+      - name: Ruff (no ignored rules)
+        run: ruff check src/ tests/ alembic/ config.py
+
+      - name: Mypy
+        run: mypy
+
+      - name: Bandit
+        run: bandit -r src/ config.py -q
+
+      - name: pip-audit (locked dependencies)
+        run: pip-audit -r requirements.lock --no-deps --disable-pip
 
   test:
     name: Unit & Integration Tests
@@ -71,14 +87,18 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements.lock
 
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio
-          pip install -r requirements.txt
-          python -m spacy download en_core_web_sm || true
+          pip install "torch==$(grep -E '^torch==' requirements.lock | cut -d= -f3)" --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.lock
+          pip install -r requirements-dev.txt
+          python -m spacy download en_core_web_sm
 
+      # Includes tests/test_evaluation_harness.py, which checks the RAGAS harness offline.
+      # The live evaluation (python tests/evaluation.py) needs Qdrant and an LLM backend.
       - name: Run Pytest Suite
         env:
           POSTGRES_HOST: localhost
@@ -87,15 +107,38 @@ jobs:
           POSTGRES_PASSWORD: test_password
           POSTGRES_DB: askthecompany_test
           REDIS_URL: redis://localhost:6379
-          JWT_SECRET: test_secret_ci_key
+          JWT_SECRET: test_secret_ci_key_at_least_32_chars
           AUTH_MODE: local
-        run: |
-          pytest tests/ -v
+          APP_ENV: dev
+        run: pytest tests/ -v
+
+  frontend:
+    name: Frontend lint, types, build and audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - run: npm audit --audit-level=high
 
   docker-build:
     name: Container Build Verification
     runs-on: ubuntu-latest
-    needs: [lint-and-typecheck, test]
+    needs: [backend-quality, test, frontend]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -103,10 +146,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Application Docker Image
+      - name: Build API image
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile
           push: false
-          tags: askthecompany/api:latest
+          tags: askthecompany/api:ci
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: askthecompany/frontend:ci

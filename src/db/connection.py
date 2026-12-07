@@ -1,11 +1,13 @@
 import logging
 import os
+
 from alembic import command
 from alembic.config import Config as AlembicConfig
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as rest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
 from config import Config
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ def init_postgres():
 # ==========================================
 # Qdrant Setup
 # ==========================================
+qdrant_client: QdrantClient | None
 try:
     qdrant_client = QdrantClient(host=Config.QDRANT_HOST, port=Config.QDRANT_PORT)
 except Exception as e:
@@ -43,6 +46,13 @@ except Exception as e:
 
 COLLECTION_NAME = "ask_the_company"
 
+
+def require_qdrant(client: QdrantClient | None) -> QdrantClient:
+    """Returns the Qdrant client, or raises when it could not be created at startup."""
+    if client is None:
+        raise RuntimeError("Qdrant is not available")
+    return client
+
 def init_qdrant():
     if not qdrant_client:
         logger.info("Qdrant client not initialized; skipping collection creation.")
@@ -50,7 +60,7 @@ def init_qdrant():
     try:
         collections = qdrant_client.get_collections().collections
         exists = any(c.name == COLLECTION_NAME for c in collections)
-        
+
         if not exists:
             qdrant_client.create_collection(
                 collection_name=COLLECTION_NAME,

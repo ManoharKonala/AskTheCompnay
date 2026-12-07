@@ -209,14 +209,16 @@ def test_admin_endpoints_reject_non_admin(client, db_session):
     assert client.get("/admin/logs", headers=headers).status_code == 403
     assert client.get("/admin/dlq", headers=headers).status_code == 403
     assert client.post(f"/admin/dlq/{failed.id}/retry", headers=headers).status_code == 403
-    assert client.put("/admin/users/regular_user/groups", json={"groups": ["admin"]}, headers=headers).status_code == 403
+    response = client.put("/admin/users/regular_user/groups", json={"groups": ["admin"]}, headers=headers)
+    assert response.status_code == 403
 
 
 def test_oidc_rejects_forged_unsigned_admin_token(client, monkeypatch):
     import base64
     import json
-    from config import Config
+
     import src.auth.oidc as oidc_mod
+    from config import Config
 
     def _b64u(data: dict) -> str:
         raw = json.dumps(data).encode("utf-8")
@@ -245,10 +247,12 @@ def test_oidc_rejects_forged_unsigned_admin_token(client, monkeypatch):
 
 def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
     import datetime
+
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from config import Config
+
     import src.auth.oidc as oidc_mod
+    from config import Config
 
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
@@ -265,7 +269,7 @@ def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
     monkeypatch.setattr(Config, "OIDC_AUDIENCE", "askthecompany-app")
     monkeypatch.setattr(oidc_mod, "get_jwks_client", lambda: _FakeJWKS())
 
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     valid_token = pyjwt.encode(
         {
             "sub": "alice",
@@ -307,6 +311,7 @@ def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
 
 def test_f004_registration_restricted_and_no_role_escalation(client, monkeypatch):
     import pytest
+
     from config import Config
     from src.main import seed_bootstrap_admin
 
@@ -329,7 +334,9 @@ def test_f004_registration_restricted_and_no_role_escalation(client, monkeypatch
     assert res_esc.status_code == 422
 
 
-def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(client, db_session, monkeypatch, mock_celery):
+def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(
+    client, db_session, monkeypatch, mock_celery
+):
     from config import Config
     from src.db.models import User
 
@@ -402,6 +409,7 @@ def test_f005_upload_requires_valid_explicit_allowed_groups(client, mock_celery)
 
 def test_f013_refuses_default_or_missing_secrets_in_production(monkeypatch):
     import pytest
+
     from config import Config
 
     monkeypatch.setattr(Config, "APP_ENV", "production")
@@ -459,9 +467,9 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
 
     login_path = os.path.join(project_root, "frontend", "src", "app", "login", "page.tsx")
     api_path = os.path.join(project_root, "frontend", "src", "lib", "api.ts")
-    with open(login_path, "r", encoding="utf-8") as f:
+    with open(login_path, encoding="utf-8") as f:
         login_src = f.read()
-    with open(api_path, "r", encoding="utf-8") as f:
+    with open(api_path, encoding="utf-8") as f:
         api_src = f.read()
 
     for secret in ("guest123", "hr123", "manager123", "admin123"):
@@ -473,6 +481,7 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
 
 def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeypatch):
     import requests
+
     from config import Config
     from src.main import app, get_llm_service, get_search_service
     from src.retrieval.llm import LLMService
@@ -482,7 +491,14 @@ def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeyp
     mock_search = MagicMock()
     mock_search.semantic_cache_lookup.return_value = None
     mock_search.search.return_value = [
-        {"id": 1, "filename": "policy.md", "source_type": "confluence", "text": "Policy details", "allowed_groups": ["Public"], "rerank_score": 2.0}
+        {
+            "id": 1,
+            "filename": "policy.md",
+            "source_type": "confluence",
+            "text": "Policy details",
+            "allowed_groups": ["Public"],
+            "rerank_score": 2.0,
+        }
     ]
 
     monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
@@ -507,6 +523,7 @@ def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeyp
 
 def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch):
     import inspect
+
     import src.db.connection as db_conn
     from src.main import app, get_llm_service, get_search_service, query_rag
 
@@ -516,7 +533,14 @@ def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch
     mock_search = MagicMock()
     mock_search.semantic_cache_lookup.return_value = None
     mock_search.search.return_value = [
-        {"id": 1, "filename": "policy.md", "source_type": "confluence", "text": "Details", "allowed_groups": ["Public"], "rerank_score": 2.0}
+        {
+            "id": 1,
+            "filename": "policy.md",
+            "source_type": "confluence",
+            "text": "Details",
+            "allowed_groups": ["Public"],
+            "rerank_score": 2.0,
+        }
     ]
     mock_llm = MagicMock()
     mock_llm.generate_answer.return_value = ("Answer [Source: policy.md]", ["policy.md"])
@@ -586,10 +610,11 @@ def test_f022_health_live_and_ready_status_codes(client, monkeypatch):
 
 def test_f024_prometheus_target_and_request_id_logging(client, project_root, caplog):
     import os
+
     import yaml
 
     prom_path = os.path.join(project_root, "prometheus.yml")
-    with open(prom_path, "r", encoding="utf-8") as f:
+    with open(prom_path, encoding="utf-8") as f:
         prom_cfg = yaml.safe_load(f)
     targets = prom_cfg["scrape_configs"][0]["static_configs"][0]["targets"]
     assert "api:8000" in targets

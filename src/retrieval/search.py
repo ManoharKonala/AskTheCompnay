@@ -1,15 +1,15 @@
 import logging
-from typing import List, Dict, Any, Optional
+from typing import Any
 
 try:
     from FlagEmbedding import FlagReranker
 except ImportError:
     FlagReranker = None
-from qdrant_client.http import models as rest
 import redis
+from qdrant_client.http import models as rest
 
 try:
-    from langfuse.decorators import observe, langfuse_context
+    from langfuse.decorators import langfuse_context, observe
 except ImportError:
     def observe(*args, **kwargs):
         def decorator(func):
@@ -21,21 +21,21 @@ except ImportError:
     langfuse_context = _DummyLangfuseContext()
 
 from config import Config
-from src.db.connection import qdrant_client, COLLECTION_NAME
+from src.db.connection import COLLECTION_NAME, qdrant_client, require_qdrant
 from src.ingestion.pipeline import IngestionPipeline
 
 logger = logging.getLogger(__name__)
 
 class SearchService:
-    def __init__(self, pipeline: Optional[IngestionPipeline] = None, llm_service=None):
+    def __init__(self, pipeline: IngestionPipeline | None = None, llm_service=None):
         if pipeline:
             self.pipeline = pipeline
         else:
             self.pipeline = IngestionPipeline()
-        
+
         # Accept injected LLMService to avoid creating a new one per search() call
         self._llm_service = llm_service
-            
+
         self.reranker = None
         if FlagReranker:
             try:
@@ -43,20 +43,20 @@ class SearchService:
                 self.reranker = FlagReranker('BAAI/bge-reranker-v2-m3', use_fp16=False)
             except Exception as e:
                 logger.warning(f"Could not load FlagReranker: {e}")
-        
+
         self.redis_connected = False
         self.redisvl_index = None
         self.redis_client = None
-        
+
         try:
             self.redis_client = redis.Redis.from_url(Config.REDIS_URL, decode_responses=False)
             self.redis_connected = True
             logger.info("Connected to Redis for semantic caching.")
-            
+
             from redisvl.index import SearchIndex
-            from redisvl.schema import IndexSchema
             from redisvl.query import VectorQuery
-            
+            from redisvl.schema import IndexSchema
+
             schema = IndexSchema.from_dict({
                 "index": {
                     "name": "semantic_cache",
@@ -68,8 +68,8 @@ class SearchService:
                     {"name": "response_text", "type": "text"},
                     {"name": "allowed_groups", "type": "tag"},
                     {
-                        "name": "query_vector", 
-                        "type": "vector", 
+                        "name": "query_vector",
+                        "type": "vector",
                         "attrs": {
                             "dims": 1024,
                             "distance_metric": "cosine",
@@ -79,14 +79,14 @@ class SearchService:
                     }
                 ]
             })
-            
+
             self.redisvl_index = SearchIndex(schema, self.redis_client)
             self.redisvl_index.create(overwrite=False)
             self.VectorQuery = VectorQuery
         except Exception as e:
             logger.error(f"Failed to connect to Redis/RedisVL: {e}")
 
-    def semantic_cache_lookup(self, query_text: str, user_groups: List[str]) -> Optional[str]:
+    def semantic_cache_lookup(self, query_text: str, user_groups: list[str]) -> str | None:
         if not self.redisvl_index:
             return None
         try:
@@ -108,7 +108,7 @@ class SearchService:
                 num_results=20,
                 dialect=2
             )
-            
+
             results = self.redisvl_index.query(query)
             if not results:
                 return None
@@ -133,7 +133,7 @@ class SearchService:
             logger.error(f"Semantic Cache lookup failed: {e}")
         return None
 
-    def semantic_cache_set(self, query_text: str, response_text: str, allowed_groups: List[str]):
+    def semantic_cache_set(self, query_text: str, response_text: str, allowed_groups: list[str]):
         if not self.redisvl_index or not self.redis_client:
             return
         if not response_text or not allowed_groups:
@@ -143,8 +143,9 @@ class SearchService:
             return
         try:
             import uuid
+
             import numpy as np
-            
+
             embeddings = self.pipeline.model.encode(
                 [query_text],
                 return_dense=True,
@@ -153,7 +154,7 @@ class SearchService:
             )
             raw_dense = embeddings['dense_vecs'][0]
             dense_vector = raw_dense.tolist() if hasattr(raw_dense, 'tolist') else raw_dense
-            
+
             record = {
                 "query_text": query_text,
                 "response_text": response_text,
@@ -163,7 +164,7 @@ class SearchService:
             # but load() handles it.
             # Convert vector to numpy float32 bytes for Redis hash storage
             record["query_vector"] = np.array(dense_vector, dtype=np.float32).tobytes()
-            
+
             key = f"cache:{uuid.uuid4()}"
             self.redis_client.hset(key, mapping=record)
             # Expire after 1 hour
@@ -173,7 +174,7 @@ class SearchService:
             logger.error(f"Failed to write to cache: {e}")
 
     @observe(as_type="span")
-    def search(self, query_text: str, user_groups: List[str], limit: int = 5) -> List[Dict[str, Any]]:
+    def search(self, query_text: str, user_groups: list[str], limit: int = 5) -> list[dict[str, Any]]:
         langfuse_context.update_current_observation(
             input={"query": query_text, "user_groups": user_groups, "limit": limit}
         )
@@ -183,10 +184,10 @@ class SearchService:
             from src.retrieval.llm import LLMService
             self._llm_service = LLMService()
         hyde_answer = self._llm_service.generate_hyde(query_text)
-        
+
         # Combine query + hyde_answer for embedding
         combined_text = f"{query_text}\n{hyde_answer}"
-        
+
         # 1. Generate dense and sparse embeddings for the COMBINED text
         embeddings = self.pipeline.model.encode(
             [combined_text],
@@ -194,18 +195,18 @@ class SearchService:
             return_sparse=True,
             return_colbert_vecs=False
         )
-        
+
         raw_dense = embeddings['dense_vecs'][0]
         dense_vector = raw_dense.tolist() if hasattr(raw_dense, 'tolist') else raw_dense
         sparse_weights = embeddings['lexical_weights'][0]
         qdrant_sparse = self.pipeline.get_sparse_vector(sparse_weights)
-        
+
         # Build SparseVector for Qdrant prefetch query
         sparse_query = rest.SparseVector(
             indices=qdrant_sparse.indices,
             values=qdrant_sparse.values
         )
-        
+
         # 2. Build Access Control Filter (ACLs + active document version only)
         # Match chunks whose allowed_groups intersect with user_groups OR have 'Public'
         allowed_list = list(set(user_groups + ["Public"]))
@@ -221,13 +222,13 @@ class SearchService:
                 ),
             ]
         )
-        
+
         # 3. Perform Hybrid Search in Qdrant (Dense + Sparse with RRF)
         # We retrieve twice the limit to allow the reranker to work on a larger pool
         prefetch_limit = max(20, limit * 2)
-        
+
         try:
-            response = qdrant_client.query_points(
+            response = require_qdrant(qdrant_client).query_points(
                 collection_name=COLLECTION_NAME,
                 prefetch=[
                     rest.Prefetch(
@@ -244,23 +245,24 @@ class SearchService:
                 query_filter=acl_filter,
                 limit=prefetch_limit
             )
-            
+
             retrieved_chunks = []
             for point in response.points:
+                payload = point.payload or {}
                 retrieved_chunks.append({
                     "id": point.id,
-                    "text": point.payload["text"],
-                    "filename": point.payload["filename"],
-                    "source_type": point.payload["source_type"],
-                    "allowed_groups": point.payload["allowed_groups"]
+                    "text": payload["text"],
+                    "filename": payload["filename"],
+                    "source_type": payload["source_type"],
+                    "allowed_groups": payload["allowed_groups"]
                 })
         except Exception as e:
             logger.error(f"Qdrant search failed: {e}")
             return []
-            
+
         if not retrieved_chunks:
             return []
-            
+
         # 4. Re-rank the retrieved chunks using BGE-Reranker if available (fail closed if absent/broken)
         reranked_ok = False
         if self.reranker:
@@ -287,6 +289,6 @@ class SearchService:
             for chunk in retrieved_chunks:
                 chunk["rerank_score"] = None
                 chunk["reranked"] = False
-        
+
         # Return the top-K chunks
         return retrieved_chunks[:limit]

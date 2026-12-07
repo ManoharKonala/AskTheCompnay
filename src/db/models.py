@@ -1,64 +1,78 @@
 import datetime
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, JSON
-from sqlalchemy.orm import declarative_base, relationship
+from typing import Any
 
-Base = declarative_base()
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _public_only() -> list[str]:
+    return ["Public"]
+
+
+class Base(DeclarativeBase):
+    pass
+
 
 class User(Base):
     __tablename__ = "users"
 
-    id = Column(Integer, primary_key=True, index=True)
-    username = Column(String, unique=True, index=True, nullable=False)
-    hashed_password = Column(String, nullable=False)
-    groups = Column(JSON, nullable=False, default=list)  # e.g. ["HR", "Management", "Engineering"]
-    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    username: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    hashed_password: Mapped[str] = mapped_column(String, nullable=False)
+    groups: Mapped[Any] = mapped_column(JSON, nullable=False, default=list)  # e.g. ["HR", "Management", "Engineering"]
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
 
     logs = relationship("AuditLog", back_populates="user")
 
 class Document(Base):
     __tablename__ = "documents"
 
-    id = Column(Integer, primary_key=True, index=True)
-    filename = Column(String, nullable=False)
-    source_type = Column(String, nullable=False)  # "confluence", "slack", "excel", "pdf"
-    filepath = Column(String, nullable=False)
-    version = Column(Integer, default=1, nullable=False)
-    is_active = Column(Integer, default=1, nullable=False) # 1 for active, 0 for archived/deleted
-    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    filename: Mapped[str] = mapped_column(String, nullable=False)
+    source_type: Mapped[str] = mapped_column(String, nullable=False)  # "confluence", "slack", "excel", "pdf"
+    filepath: Mapped[str] = mapped_column(String, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_active: Mapped[int] = mapped_column(Integer, default=1, nullable=False) # 1 for active, 0 for archived/deleted
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
 
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
 
-    id = Column(Integer, primary_key=True, index=True)
-    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False)
-    chunk_index = Column(Integer, nullable=False)
-    text_content = Column(Text, nullable=False)
-    allowed_groups = Column(JSON, nullable=False, default=lambda: ["Public"])  # e.g. ["HR", "Management"] or ["Public"]
-    
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    document_id: Mapped[int] = mapped_column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text_content: Mapped[str] = mapped_column(Text, nullable=False)
+    # e.g. ["HR", "Management"] or ["Public"]
+    allowed_groups: Mapped[Any] = mapped_column(JSON, nullable=False, default=_public_only)
+
     document = relationship("Document", back_populates="chunks")
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    query = Column(Text, nullable=False)
-    response = Column(Text, nullable=False)
-    retrieved_chunks = Column(JSON, nullable=True)  # List of chunk IDs and document names
-    timestamp = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    response: Mapped[str] = mapped_column(Text, nullable=False)
+    retrieved_chunks: Mapped[Any] = mapped_column(JSON, nullable=True)  # List of chunk IDs and document names
+    timestamp: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
 
     user = relationship("User", back_populates="logs")
 
 class FailedIngestion(Base):
     __tablename__ = "failed_ingestions"
 
-    id = Column(Integer, primary_key=True, index=True)
-    filepath = Column(String, nullable=False)
-    source_type = Column(String, nullable=False)
-    allowed_groups = Column(JSON, nullable=True)
-    error_message = Column(Text, nullable=False)
-    retry_count = Column(Integer, default=0, nullable=False)
-    status = Column(String, default="FAILED", nullable=False)  # "FAILED", "RETRIED", "RESOLVED"
-    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    filepath: Mapped[str] = mapped_column(String, nullable=False)
+    source_type: Mapped[str] = mapped_column(String, nullable=False)
+    allowed_groups: Mapped[Any] = mapped_column(JSON, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String, default="FAILED", nullable=False)  # "FAILED", "RETRIED", "RESOLVED"
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)

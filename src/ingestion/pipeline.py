@@ -1,7 +1,7 @@
-import os
 import hashlib
 import logging
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any
 from urllib.parse import urlparse
 
 import redis
@@ -11,7 +11,7 @@ from qdrant_client.http import models as rest
 from sqlalchemy.orm import Session
 
 from config import Config
-from src.db.connection import SessionLocal, qdrant_client, COLLECTION_NAME, init_dbs
+from src.db.connection import COLLECTION_NAME, SessionLocal, init_dbs, qdrant_client, require_qdrant
 from src.db.models import Document, DocumentChunk
 from src.ingestion.parsers import (
     ConfluenceParser,
@@ -22,14 +22,14 @@ from src.ingestion.parsers import (
     validate_allowed_groups,
 )
 
-SEED_FILE_ACLS: Dict[str, List[str]] = {
+SEED_FILE_ACLS: dict[str, list[str]] = {
     "sample_policy.md": ["HR", "Management"],
     "employee_salary_bands.csv": ["HR", "Management", "Finance"],
     "employee_handbook.pdf": ["Public"],
     "slack_export.json": ["Public"],
 }
 
-SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
+SEED_SOURCE_DEFAULT_ACLS: dict[str, list[str]] = {
     "confluence": ["HR", "Management"],
     "excel": ["HR", "Management", "Finance"],
     "pdf": ["Public"],
@@ -38,10 +38,10 @@ SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
 
 logger = logging.getLogger(__name__)
 
-def build_lsh_redis_config(redis_url: str) -> Dict[str, Any]:
+def build_lsh_redis_config(redis_url: str) -> dict[str, Any]:
     """Parse REDIS_URL (auth, custom port, db, TLS) into datasketch Redis storage parameters."""
     parsed = urlparse(redis_url)
-    cfg: Dict[str, Any] = {
+    cfg: dict[str, Any] = {
         "host": parsed.hostname or "localhost",
         "port": parsed.port or 6379,
     }
@@ -86,7 +86,7 @@ class IngestionPipeline:
         # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
         # use_fp16=False is safer for CPU inference
         self.model = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
-        
+
         self.parsers = {
             "confluence": ConfluenceParser(),
             "slack": SlackParser(),
@@ -101,7 +101,7 @@ class IngestionPipeline:
 
     def get_sparse_vector(self, lexical_weights: dict) -> rest.SparseVector:
         """Convert lexical weights from BGE-M3 into a Qdrant SparseVector."""
-        aggregated: Dict[int, float] = {}
+        aggregated: dict[int, float] = {}
         for token, weight in lexical_weights.items():
             idx = self.hash_token(str(token))
             w = float(weight)
@@ -113,7 +113,7 @@ class IngestionPipeline:
         # Qdrant requires sparse vector indices to be unique and sorted
         if aggregated:
             sorted_pairs = sorted(aggregated.items())
-            indices, values = zip(*sorted_pairs)
+            indices, values = zip(*sorted_pairs, strict=True)
             return rest.SparseVector(indices=list(indices), values=list(values))
         return rest.SparseVector(indices=[], values=[])
 
@@ -122,13 +122,13 @@ class IngestionPipeline:
         db: Session,
         filepath: str,
         source_type: str,
-        allowed_groups: Optional[List[str]] = None,
+        allowed_groups: list[str] | None = None,
     ):
         validated_groups = validate_allowed_groups(allowed_groups)
         is_temp = False
         actual_filepath = filepath
         filename = os.path.basename(filepath)
-        
+
         try:
             if filepath.startswith("minio://"):
                 parts = filepath.replace("minio://", "").split("/")
@@ -137,6 +137,7 @@ class IngestionPipeline:
                 filename = object_name
 
                 import tempfile
+
                 from minio import Minio
                 minio_client = Minio(
                     Config.MINIO_ENDPOINT,
@@ -285,7 +286,7 @@ class IngestionPipeline:
 
                 # Upsert points into Qdrant before committing Postgres
                 if points:
-                    qdrant_client.upsert(
+                    require_qdrant(qdrant_client).upsert(
                         collection_name=COLLECTION_NAME,
                         points=points
                     )
@@ -294,7 +295,7 @@ class IngestionPipeline:
 
                 # Tombstone prior Qdrant chunks and evict stale semantic cache entries
                 if prior_active_ids:
-                    qdrant_client.set_payload(
+                    require_qdrant(qdrant_client).set_payload(
                         collection_name=COLLECTION_NAME,
                         payload={"is_active": False},
                         points=rest.FilterSelector(
@@ -321,7 +322,7 @@ class IngestionPipeline:
                 db.rollback()
                 if upserted_to_qdrant and doc.id is not None:
                     try:
-                        qdrant_client.delete(
+                        require_qdrant(qdrant_client).delete(
                             collection_name=COLLECTION_NAME,
                             points_selector=rest.FilterSelector(
                                 filter=rest.Filter(
@@ -364,7 +365,7 @@ class IngestionPipeline:
         db = SessionLocal()
         try:
             init_dbs()
-            
+
             # Subdirectories map to source types
             source_mapping = {
                 "confluence": "confluence",
@@ -372,12 +373,12 @@ class IngestionPipeline:
                 "excel": "excel",
                 "pdfs": "pdf"
             }
-            
+
             for folder_name, source_type in source_mapping.items():
                 folder_path = os.path.join(data_dir, folder_name)
                 if not os.path.exists(folder_path):
                     continue
-                    
+
                 for root, _, files in os.walk(folder_path):
                     for file in files:
                         filepath = os.path.join(root, file)

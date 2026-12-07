@@ -10,6 +10,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
+# Seconds to wait for the API. Queries and uploads run retrieval, the LLM or ingestion, so they get longer.
+API_TIMEOUT = 10
+SLOW_API_TIMEOUT = 120
 
 
 def render_acl_badge_html(group: str) -> str:
@@ -48,21 +51,6 @@ def render_chunk_card_html(chunk: dict) -> str:
     )
 
 
-def setup_demo_users():
-    # Demo credentials loaded from environment variables (never hardcode secrets)
-    demo_users = [
-        {"username": os.getenv("DEMO_GUEST_USER", "guest"), "password": os.getenv("DEMO_GUEST_PASS", ""), "groups": ["Public"]},
-        {"username": os.getenv("DEMO_HR_USER", "hr_staff"), "password": os.getenv("DEMO_HR_PASS", ""), "groups": ["HR"]},
-        {"username": os.getenv("DEMO_MANAGER_USER", "manager"), "password": os.getenv("DEMO_MANAGER_PASS", ""), "groups": ["Management"]},
-        {"username": os.getenv("DEMO_ADMIN_USER", "admin"), "password": os.getenv("DEMO_ADMIN_PASS", ""), "groups": ["HR", "Management", "Engineering"]},
-    ]
-    for user in demo_users:
-        try:
-            requests.post(f"{API_URL}/auth/register", json=user)
-        except Exception:
-            pass
-
-
 def main():
     st.set_page_config(
         page_title="AskTheCompany — Enterprise Multimodal RAG",
@@ -74,16 +62,16 @@ def main():
     st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-    
+
     html, body, [class*="css"] {
         font-family: 'Inter', sans-serif;
     }
-    
+
     .main {
         background-color: #0f172a;
         color: #f1f5f9;
     }
-    
+
     .stButton>button {
         background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%);
         color: white;
@@ -98,7 +86,7 @@ def main():
         transform: translateY(-2px);
         box-shadow: 0 10px 15px -3px rgba(59, 130, 246, 0.3), 0 4px 6px -2px rgba(59, 130, 246, 0.05);
     }
-    
+
     .card {
         background-color: #1e293b;
         border: 1px solid #334155;
@@ -107,7 +95,7 @@ def main():
         margin-bottom: 16px;
         box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
     }
-    
+
     .source-badge {
         display: inline-block;
         padding: 4px 8px;
@@ -117,12 +105,12 @@ def main():
         margin-right: 8px;
         text-transform: uppercase;
     }
-    
+
     .badge-confluence { background-color: #0369a1; color: #e0f2fe; }
     .badge-slack { background-color: #6b21a8; color: #f3e8ff; }
     .badge-excel { background-color: #15803d; color: #dcfce7; }
     .badge-pdf { background-color: #b91c1c; color: #fee2e2; }
-    
+
     .acl-badge {
         display: inline-block;
         padding: 4px 8px;
@@ -133,14 +121,14 @@ def main():
         color: #f3f4f6;
         border: 1px solid #4b5563;
     }
-    
+
     .score-badge {
         float: right;
         font-size: 0.85rem;
         font-weight: 600;
         color: #10b981;
     }
-    
+
     .header-gradient {
         background: linear-gradient(to right, #3b82f6, #8b5cf6);
         -webkit-background-clip: text;
@@ -158,8 +146,6 @@ def main():
         st.session_state["username"] = None
     if "user_groups" not in st.session_state:
         st.session_state["user_groups"] = []
-
-    setup_demo_users()
 
     with st.sidebar:
         st.markdown("### 🔐 Identity & Access Control")
@@ -183,6 +169,7 @@ def main():
                 response = requests.post(
                     f"{API_URL}/auth/token",
                     data={"username": username, "password": password},
+                    timeout=API_TIMEOUT,
                 )
                 if response.status_code == 200:
                     data = response.json()
@@ -226,6 +213,7 @@ def main():
                             f"{API_URL}/query",
                             json={"query": query},
                             headers=headers,
+                            timeout=SLOW_API_TIMEOUT,
                         )
 
                         if res.status_code == 200:
@@ -249,7 +237,10 @@ def main():
 
                             st.markdown("---")
                             st.markdown("### 📂 Source Lineage & ACL Verification")
-                            st.write("Below are the exact document chunks retrieved from the vector database. Notice how they match your user permissions:")
+                            st.write(
+                                "Below are the exact document chunks retrieved from the vector database. "
+                                "Notice how they match your user permissions:"
+                            )
 
                             for chunk in chunks:
                                 st.markdown(render_chunk_card_html(chunk), unsafe_allow_html=True)
@@ -265,13 +256,16 @@ def main():
 
         with col1:
             st.markdown("#### Ingestion Control")
-            st.write("Trigger the ingestion pipeline to parse all files in `data/seed` and upsert them to Qdrant and PostgreSQL.")
+            st.write(
+                "Trigger the ingestion pipeline to parse all files in `data/seed` "
+                "and upsert them to Qdrant and PostgreSQL."
+            )
 
             if st.button("🚀 Trigger Seed Ingestion"):
                 with st.spinner("Running ingestion pipeline on seed data..."):
                     try:
                         headers = {"Authorization": f"Bearer {st.session_state.token}"}
-                        res = requests.post(f"{API_URL}/ingest", headers=headers)
+                        res = requests.post(f"{API_URL}/ingest", headers=headers, timeout=API_TIMEOUT)
                         if res.status_code == 200:
                             st.success("Ingestion dispatched successfully!")
                             st.json(res.json())
@@ -302,6 +296,7 @@ def main():
                                     headers=headers,
                                     files=files,
                                     data={"allowed_groups": ",".join(selected_acl_groups)},
+                                    timeout=SLOW_API_TIMEOUT,
                                 )
                                 if res.status_code == 200:
                                     st.success("File uploaded and task dispatched!")
@@ -318,9 +313,17 @@ def main():
                 health_res = requests.get(f"{API_URL}/health", timeout=3)
                 if health_res.status_code == 200:
                     health_data = health_res.json()
-                    st.success("🟢 PostgreSQL Connected" if health_data.get("postgres") else "🔴 PostgreSQL Disconnected")
-                    st.success("🟢 Qdrant Vector DB Connected" if health_data.get("qdrant") else "🔴 Qdrant Vector DB Disconnected")
-                    st.success("🟢 Redis Cache Connected" if health_data.get("redis") else "🔴 Redis Cache Disconnected")
+                    st.success(
+                        "🟢 PostgreSQL Connected" if health_data.get("postgres") else "🔴 PostgreSQL Disconnected"
+                    )
+                    st.success(
+                        "🟢 Qdrant Vector DB Connected"
+                        if health_data.get("qdrant")
+                        else "🔴 Qdrant Vector DB Disconnected"
+                    )
+                    st.success(
+                        "🟢 Redis Cache Connected" if health_data.get("redis") else "🔴 Redis Cache Disconnected"
+                    )
                 else:
                     st.error("🔴 Failed to fetch health status from API.")
             except Exception:
@@ -328,12 +331,15 @@ def main():
 
         st.markdown("---")
         st.markdown("### 📜 Query Audit Logs")
-        st.write("This log displays all queries processed by the RAG system, including the user, query, response, and retrieved sources. This is persisted in PostgreSQL.")
+        st.write(
+            "This log displays all queries processed by the RAG system, including the user, query, "
+            "response, and retrieved sources. This is persisted in PostgreSQL."
+        )
 
         if st.session_state["token"]:
             headers = {"Authorization": f"Bearer {st.session_state['token']}"}
             try:
-                res = requests.get(f"{API_URL}/admin/logs", headers=headers, params={"limit": 50})
+                res = requests.get(f"{API_URL}/admin/logs", headers=headers, params={"limit": 50}, timeout=API_TIMEOUT)
                 if res.status_code == 200:
                     data = res.json()
                     logs = data.get("logs", data) if isinstance(data, dict) else data
@@ -346,7 +352,9 @@ def main():
                                 "Timestamp": log["timestamp"],
                                 "User ID": log["user_id"],
                                 "Query": log["query"],
-                                "Response": log["response"][:100] + "..." if len(log["response"]) > 100 else log["response"],
+                                "Response": (
+                                    log["response"][:100] + "..." if len(log["response"]) > 100 else log["response"]
+                                ),
                                 "Retrieved Chunks": str(log["retrieved_chunks"]),
                             })
                         df_logs = pd.DataFrame(log_data)
