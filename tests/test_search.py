@@ -1,3 +1,5 @@
+import secrets
+
 from src.retrieval.search import SearchService
 
 
@@ -217,12 +219,13 @@ def test_f009_lsh_redis_url_parsing_and_version_reupload(tmp_path, monkeypatch):
     import src.ingestion.pipeline as pipe_mod
     from src.db.models import Base, Document
 
-    cfg = pipe_mod.build_lsh_redis_config("rediss://svc:s3cr3t@redis.internal:6380/4")
+    password = secrets.token_urlsafe(12)  # generated so no credential-shaped URL is committed
+    cfg = pipe_mod.build_lsh_redis_config(f"rediss://svc:{password}@redis.internal:6380/4")
     assert cfg == {
         "host": "redis.internal",
         "port": 6380,
         "db": 4,
-        "password": "s3cr3t",
+        "password": password,
         "username": "svc",
         "ssl": True,
     }

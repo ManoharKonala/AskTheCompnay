@@ -99,6 +99,10 @@ jobs:
 
       # Includes tests/test_evaluation_harness.py, which checks the RAGAS harness offline.
       # The live evaluation (python tests/evaluation.py) needs Qdrant and an LLM backend.
+      # A throwaway JWT secret per run, so no secret is stored in the repository.
+      - name: Generate test JWT secret
+        run: echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+
       - name: Run Pytest Suite
         env:
           POSTGRES_HOST: localhost
@@ -107,7 +111,6 @@ jobs:
           POSTGRES_PASSWORD: test_password
           POSTGRES_DB: askthecompany_test
           REDIS_URL: redis://localhost:6379
-          JWT_SECRET: test_secret_ci_key_at_least_32_chars
           AUTH_MODE: local
           APP_ENV: dev
         run: pytest tests/ -v
