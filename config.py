@@ -12,6 +12,14 @@ class Config:
     APP_ENV = os.getenv("APP_ENV", "production").lower()
     BOOTSTRAP_ADMIN_USER = os.getenv("BOOTSTRAP_ADMIN_USER", "")
     BOOTSTRAP_ADMIN_PASSWORD = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+    # Demo accounts created on startup only when APP_ENV=dev, so the login page works on a fresh
+    # dev database. An account without a password is skipped; nothing here is ever hardcoded.
+    DEMO_USERS = (
+        (os.getenv("DEMO_GUEST_USER", "guest"), os.getenv("DEMO_GUEST_PASS", ""), ("Public",)),
+        (os.getenv("DEMO_HR_USER", "hr_staff"), os.getenv("DEMO_HR_PASS", ""), ("HR", "Public")),
+        (os.getenv("DEMO_MANAGER_USER", "manager"), os.getenv("DEMO_MANAGER_PASS", ""), ("Management", "Public")),
+        (os.getenv("DEMO_ADMIN_USER", "admin"), os.getenv("DEMO_ADMIN_PASS", ""), ("admin", "Public")),
+    )
     MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25")) * 1024 * 1024
     EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "16")))
     KNOWN_ACL_GROUPS = tuple(

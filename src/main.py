@@ -92,6 +92,28 @@ def seed_bootstrap_admin() -> None:
         db.close()
 
 
+def seed_dev_demo_users() -> None:
+    """Creates the demo accounts from Config.DEMO_USERS, only when APP_ENV is 'dev'.
+
+    Passwords come from the environment. Accounts with no password, or with an .env.example
+    placeholder, are skipped, and existing users are never changed.
+    """
+    if Config.APP_ENV != "dev":
+        return
+    db = db_connection.SessionLocal()
+    try:
+        for username, password, groups in Config.DEMO_USERS:
+            if not username or not password or password.startswith("<") or password in Config._INSECURE_DEFAULTS:
+                continue
+            if db.query(User).filter(User.username == username).first():
+                continue
+            db.add(User(username=username, hashed_password=get_password_hash(password), groups=list(groups)))
+            db.commit()
+            logger.info("Seeded dev demo user '%s' (%s).", username, ", ".join(groups))
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Config.validate_runtime_secrets()
@@ -99,6 +121,7 @@ async def lifespan(app: FastAPI):
     init_dbs()
     ensure_minio_bucket()
     seed_bootstrap_admin()
+    seed_dev_demo_users()
     logger.info("Application startup complete.")
     yield
     logger.info("Application shutdown.")
