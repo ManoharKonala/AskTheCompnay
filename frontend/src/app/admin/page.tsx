@@ -8,6 +8,7 @@ import {
   fetchAuditLogs,
   fetchDLQRecords,
   retryDLQTask,
+  errorMessage,
   AuditLogItem,
   DLQRecord,
 } from "@/lib/api";
@@ -49,8 +50,8 @@ export default function AdminPage() {
       const data = await fetchDLQRecords();
       setDlqRecords(data.records || []);
       setDlqTotal(data.total || 0);
-    } catch (err: any) {
-      setMessage({ type: "error", text: err.message || "Failed to load DLQ" });
+    } catch (err) {
+      setMessage({ type: "error", text: errorMessage(err, "Failed to load DLQ") });
     }
   };
 
@@ -60,16 +61,39 @@ export default function AdminPage() {
       const data = await fetchAuditLogs();
       setAuditLogs(data.logs || []);
       setAuditTotal(data.total || 0);
-    } catch (err: any) {
-      setMessage({ type: "error", text: err.message || "Failed to load audit logs" });
+    } catch (err) {
+      setMessage({ type: "error", text: errorMessage(err, "Failed to load audit logs") });
     }
   };
 
+  // Load the open tab's data. State is only set in the promise callbacks, and a tab switch
+  // before the request returns discards the stale result.
   useEffect(() => {
-    if (authenticated) {
-      if (activeTab === "dlq") loadDLQ();
-      if (activeTab === "audit") loadAuditLogs();
+    if (!authenticated || activeTab === "ingest") return;
+    let stale = false;
+    const fail = (fallback: string) => (err: unknown) => {
+      if (!stale) setMessage({ type: "error", text: errorMessage(err, fallback) });
+    };
+    if (activeTab === "dlq") {
+      fetchDLQRecords()
+        .then((data) => {
+          if (stale) return;
+          setDlqRecords(data.records || []);
+          setDlqTotal(data.total || 0);
+        })
+        .catch(fail("Failed to load DLQ"));
+    } else {
+      fetchAuditLogs()
+        .then((data) => {
+          if (stale) return;
+          setAuditLogs(data.logs || []);
+          setAuditTotal(data.total || 0);
+        })
+        .catch(fail("Failed to load audit logs"));
     }
+    return () => {
+      stale = true;
+    };
   }, [activeTab, authenticated]);
 
   const handleSeedIngest = async () => {
@@ -82,8 +106,8 @@ export default function AdminPage() {
     try {
       const res = await triggerSeedIngest();
       setMessage({ type: "success", text: res.message || "Seed ingestion triggered!" });
-    } catch (err: any) {
-      setMessage({ type: "error", text: err.message || "Seed ingestion failed." });
+    } catch (err) {
+      setMessage({ type: "error", text: errorMessage(err, "Seed ingestion failed.") });
     } finally {
       setLoading(false);
     }
@@ -111,8 +135,8 @@ export default function AdminPage() {
       setMessage({ type: "success", text: `Uploaded ${selectedFile.name} (${selectedGroups.join(", ")}). Celery task: ${res.task}` });
       setSelectedFile(null);
       setSelectedGroups([]);
-    } catch (err: any) {
-      setMessage({ type: "error", text: err.message || "Upload failed." });
+    } catch (err) {
+      setMessage({ type: "error", text: errorMessage(err, "Upload failed.") });
     } finally {
       setLoading(false);
     }
@@ -124,8 +148,8 @@ export default function AdminPage() {
       await retryDLQTask(id);
       setMessage({ type: "success", text: `Task ${id} re-dispatched to Celery worker.` });
       loadDLQ();
-    } catch (err: any) {
-      setMessage({ type: "error", text: err.message || "Retry failed." });
+    } catch (err) {
+      setMessage({ type: "error", text: errorMessage(err, "Retry failed.") });
     }
   };
 
@@ -268,6 +292,7 @@ export default function AdminPage() {
               </h2>
               <p className="text-xs text-slate-400">
                 Tasks that permanently exhausted their retry limit (3 retries with exponential backoff).
+                {dlqTotal > 0 && ` ${dlqTotal} in total.`}
               </p>
             </div>
             <button
@@ -348,6 +373,7 @@ export default function AdminPage() {
               </h2>
               <p className="text-xs text-slate-400">
                 Immutable query history with user correlation, generated answer, and retrieved chunks.
+                {auditTotal > 0 && ` Showing ${auditLogs.length} of ${auditTotal}.`}
               </p>
             </div>
             <button

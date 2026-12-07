@@ -1,0 +1,31 @@
+# Tool settings shared by local runs and CI (.github/workflows/ci.yml).
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["venv", "frontend"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, bugbear, import sorting and pyupgrade. Nothing in these sets is ignored.
+select = ["E", "F", "W", "B", "I", "UP"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI's dependency markers are meant to be called in default arguments (B008).
+extend-immutable-calls = [
+    "fastapi.Depends", "fastapi.File", "fastapi.Form", "fastapi.Query", "fastapi.Security", "fastapi.Header",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src", "config", "tests"]
+# alembic/ holds the migrations; the import name means the installed package.
+known-third-party = ["alembic"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src", "config.py"]
+ignore_missing_imports = true
+# alembic/ (migrations, no __init__.py) must not shadow the installed alembic package.
+namespace_packages = false
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true

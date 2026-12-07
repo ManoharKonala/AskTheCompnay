@@ -209,14 +209,16 @@ def test_admin_endpoints_reject_non_admin(client, db_session):
     assert client.get("/admin/logs", headers=headers).status_code == 403
     assert client.get("/admin/dlq", headers=headers).status_code == 403
     assert client.post(f"/admin/dlq/{failed.id}/retry", headers=headers).status_code == 403
-    assert client.put("/admin/users/regular_user/groups", json={"groups": ["admin"]}, headers=headers).status_code == 403
+    response = client.put("/admin/users/regular_user/groups", json={"groups": ["admin"]}, headers=headers)
+    assert response.status_code == 403
 
 
 def test_oidc_rejects_forged_unsigned_admin_token(client, monkeypatch):
     import base64
     import json
-    from config import Config
+
     import src.auth.oidc as oidc_mod
+    from config import Config
 
     def _b64u(data: dict) -> str:
         raw = json.dumps(data).encode("utf-8")
@@ -245,10 +247,12 @@ def test_oidc_rejects_forged_unsigned_admin_token(client, monkeypatch):
 
 def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
     import datetime
+
     import jwt as pyjwt
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from config import Config
+
     import src.auth.oidc as oidc_mod
+    from config import Config
 
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
@@ -265,7 +269,7 @@ def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
     monkeypatch.setattr(Config, "OIDC_AUDIENCE", "askthecompany-app")
     monkeypatch.setattr(oidc_mod, "get_jwks_client", lambda: _FakeJWKS())
 
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     valid_token = pyjwt.encode(
         {
             "sub": "alice",
@@ -307,6 +311,7 @@ def test_oidc_verifies_signature_issuer_and_audience(client, monkeypatch):
 
 def test_f004_registration_restricted_and_no_role_escalation(client, monkeypatch):
     import pytest
+
     from config import Config
     from src.main import seed_bootstrap_admin
 
@@ -329,7 +334,9 @@ def test_f004_registration_restricted_and_no_role_escalation(client, monkeypatch
     assert res_esc.status_code == 422
 
 
-def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(client, db_session, monkeypatch, mock_celery):
+def test_f004_ingest_requires_admin_or_ingestor_and_caps_size_and_sanitizes(
+    client, db_session, monkeypatch, mock_celery
+):
     from config import Config
     from src.db.models import User
 
@@ -402,6 +409,7 @@ def test_f005_upload_requires_valid_explicit_allowed_groups(client, mock_celery)
 
 def test_f013_refuses_default_or_missing_secrets_in_production(monkeypatch):
     import pytest
+
     from config import Config
 
     monkeypatch.setattr(Config, "APP_ENV", "production")
@@ -459,9 +467,9 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
 
     login_path = os.path.join(project_root, "frontend", "src", "app", "login", "page.tsx")
     api_path = os.path.join(project_root, "frontend", "src", "lib", "api.ts")
-    with open(login_path, "r", encoding="utf-8") as f:
+    with open(login_path, encoding="utf-8") as f:
         login_src = f.read()
-    with open(api_path, "r", encoding="utf-8") as f:
+    with open(api_path, encoding="utf-8") as f:
         api_src = f.read()
 
     for secret in ("guest123", "hr123", "manager123", "admin123"):
@@ -469,3 +477,151 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
     assert "NEXT_PUBLIC_DEMO_MODE" in login_src
     assert 'setItem("atc_token"' not in api_src
     assert 'getItem("atc_token"' not in api_src
+
+
+def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeypatch):
+    import requests
+
+    from config import Config
+    from src.main import app, get_llm_service, get_search_service
+    from src.retrieval.llm import LLMService
+
+    admin_headers = _bootstrap_admin_headers(client)
+
+    mock_search = MagicMock()
+    mock_search.semantic_cache_lookup.return_value = None
+    mock_search.search.return_value = [
+        {
+            "id": 1,
+            "filename": "policy.md",
+            "source_type": "confluence",
+            "text": "Policy details",
+            "allowed_groups": ["Public"],
+            "rerank_score": 2.0,
+        }
+    ]
+
+    monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
+    monkeypatch.setattr("requests.post", lambda *a, **kw: (_ for _ in ()).throw(requests.ConnectionError("down")))
+
+    real_llm = LLMService()
+    app.dependency_overrides[get_search_service] = lambda: mock_search
+    app.dependency_overrides[get_llm_service] = lambda: real_llm
+    try:
+        res = client.post(
+            "/query",
+            json={"query": "What is the policy?"},
+            headers=admin_headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_search_service, None)
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert res.status_code in (502, 503)
+    mock_search.semantic_cache_set.assert_not_called()
+
+
+def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch):
+    import inspect
+
+    import src.db.connection as db_conn
+    from src.main import app, get_llm_service, get_search_service, query_rag
+
+    assert "db" not in inspect.signature(query_rag).parameters
+
+    admin_headers = _bootstrap_admin_headers(client)
+    mock_search = MagicMock()
+    mock_search.semantic_cache_lookup.return_value = None
+    mock_search.search.return_value = [
+        {
+            "id": 1,
+            "filename": "policy.md",
+            "source_type": "confluence",
+            "text": "Details",
+            "allowed_groups": ["Public"],
+            "rerank_score": 2.0,
+        }
+    ]
+    mock_llm = MagicMock()
+    mock_llm.generate_answer.return_value = ("Answer [Source: policy.md]", ["policy.md"])
+
+    opened_closed = []
+    orig_session_local = db_conn.SessionLocal
+
+    def _tracked_session_local():
+        sess = orig_session_local()
+        orig_close = sess.close
+
+        def _tracked_close():
+            opened_closed.append("closed")
+            return orig_close()
+
+        opened_closed.append("opened")
+        sess.close = _tracked_close
+        return sess
+
+    monkeypatch.setattr(db_conn, "SessionLocal", _tracked_session_local)
+    app.dependency_overrides[get_search_service] = lambda: mock_search
+    app.dependency_overrides[get_llm_service] = lambda: mock_llm
+    try:
+        res = client.post("/query", json={"query": "hello"}, headers=admin_headers)
+    finally:
+        app.dependency_overrides.pop(get_search_service, None)
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert res.status_code == 200
+    assert "opened" in opened_closed
+    assert "closed" in opened_closed
+
+
+def test_f022_health_live_and_ready_status_codes(client, monkeypatch):
+    import src.db.connection as db_conn
+
+    # Liveness probe always returns 200
+    live = client.get("/health/live")
+    assert live.status_code == 200
+    assert live.json()["status"] == "alive"
+
+    # Mock all deps up -> /health/ready and /health return 200
+    mock_redis = MagicMock()
+    mock_redis.ping.return_value = True
+    monkeypatch.setattr("redis.Redis.from_url", lambda *a, **kw: mock_redis)
+    monkeypatch.setattr(db_conn, "qdrant_client", MagicMock())
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status.return_value = None
+    monkeypatch.setattr("requests.get", lambda *a, **kw: ok_resp)
+
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ready"
+    assert client.get("/health").status_code == 200
+
+    # If Qdrant fails -> /health/ready and /health return 503
+    broken_qdrant = MagicMock()
+    broken_qdrant.get_collections.side_effect = RuntimeError("qdrant down")
+    monkeypatch.setattr(db_conn, "qdrant_client", broken_qdrant)
+
+    degraded = client.get("/health/ready")
+    assert degraded.status_code == 503
+    assert degraded.json()["qdrant"] is False
+    assert degraded.json()["status"] == "degraded"
+    assert client.get("/health").status_code == 503
+
+
+def test_f024_prometheus_target_and_request_id_logging(client, project_root, caplog):
+    import os
+
+    import yaml
+
+    prom_path = os.path.join(project_root, "prometheus.yml")
+    with open(prom_path, encoding="utf-8") as f:
+        prom_cfg = yaml.safe_load(f)
+    targets = prom_cfg["scrape_configs"][0]["static_configs"][0]["targets"]
+    assert "api:8000" in targets
+    assert "host.docker.internal:8000" not in targets
+
+    caplog.set_level("INFO")
+    res = client.get("/health/live", headers={"X-Request-ID": "trace-abc-123"})
+    assert res.status_code == 200
+    assert res.headers.get("X-Request-ID") == "trace-abc-123"
+    assert any("trace-abc-123" in rec.getMessage() for rec in caplog.records)

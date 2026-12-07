@@ -171,3 +171,32 @@ Do **not** implement these without explicit user approval:
 - [ ] `cd frontend && npm run lint && npx tsc --noEmit && npm run build && npm audit` passes with `0` errors and `0` vulnerabilities.
 - [ ] `bandit -r src/ config.py` re-run and delta reported honestly.
 - [ ] All unexecuted runtime checks (e.g. Docker Compose, Ollama, Keycloak, RAGAS live run) are explicitly labeled `UNVERIFIED` with exact runnable commands.
+
+---
+
+## 6. Status at handoff (Phase D complete)
+
+All Phase B, C and D findings are committed on `remediation/audit-fixes`. Last commits: F-026 `e51db39`,
+dev demo seeding `15d6e88`, F-025 `912f9bc`.
+
+Verified locally (Windows, Python 3.11 venv from `requirements.lock`):
+- `ruff check src/ tests/ alembic/ config.py`: 0 errors, no ignored rules (`pyproject.toml`).
+- `mypy` (config in `pyproject.toml`, real packages installed): no issues in 17 files.
+- `bandit -r src/ config.py`: 0 issues, no `# nosec`.
+- Frontend: `npm run lint`, `npx tsc --noEmit`, `npx next build --webpack`, `npm audit`: all clean, 0 vulnerabilities.
+
+UNVERIFIED (run these next; CI runs the first three on push):
+- `pytest tests/ -v`. Locally, importing `unstructured.partition.auto` (from `src/ingestion/parsers.py`)
+  hung on this machine, which stopped the suite before any test ran; it is most likely a blocked network
+  download at import time. The final tree has not been run through pytest. Run with
+  `APP_ENV=dev JWT_SECRET=<32+ chars> AUTH_MODE=local pytest tests/ -v`.
+- `pip-audit -r requirements.lock --no-deps --disable-pip`.
+- Live RAGAS run: `pip install -r requirements-eval.txt`, then `python tests/evaluation.py`
+  (or `--no-ragas` for the retrieval and ACL checks only). Needs Qdrant with the seed corpus and Ollama/vLLM.
+- Docker smoke test: `docker compose up -d`, then `POST /ingest` as admin, query as Public, HR and admin
+  to check ACLs and PII redaction, corrupt a file to check the DLQ and `/admin/dlq/{id}/retry`, and send a
+  forged OIDC token, which must get `401`.
+
+New issue found, not fixed: `requirements.lock` pins `langfuse==5.3.0`, which has no `langfuse.decorators`
+module, so `src/retrieval/llm.py` always uses its no-op tracing fallback. Tracing has been off all along.
+Moving to the Langfuse v3+ API (`from langfuse import observe, get_client`) should be its own finding.

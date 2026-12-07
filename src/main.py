@@ -1,60 +1,41 @@
+import logging
 import os
 import re
-import uuid
-import logging
 import tempfile
 import time
-from functools import lru_cache
+import uuid
 from contextlib import asynccontextmanager
-from typing import List, Optional, Dict, Any
+from functools import lru_cache
+from typing import Any
 
-from fastapi import FastAPI, Depends, HTTPException, status, Query, Request, UploadFile, File, Form, Response
+import structlog
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from starlette.concurrency import run_in_threadpool
-from sqlalchemy.orm import Session
+from minio import Minio
+from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, ConfigDict, Field
-try:
-    from prometheus_fastapi_instrumentator import Instrumentator
-except ImportError:
-    Instrumentator = None
 
-try:
-    from minio import Minio
-except ImportError:
-    Minio = None
-
-try:
-    from slowapi import Limiter, _rate_limit_exceeded_handler
-    from slowapi.util import get_remote_address
-    from slowapi.errors import RateLimitExceeded
-except ImportError:
-    class Limiter:
-        def __init__(self, key_func=None):
-            pass
-        def limit(self, limit_value):
-            def decorator(func):
-                return func
-            return decorator
-    def get_remote_address(request):
-        return "127.0.0.1"
-    class RateLimitExceeded(Exception):
-        pass
-    def _rate_limit_exceeded_handler(request, exc):
-        from fastapi.responses import JSONResponse
-        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+# slowapi is a locked dependency. There is deliberately no fallback: a missing rate limiter
+# must stop the app from starting rather than silently turn rate limiting off.
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from config import Config
+from src.auth.jwt import create_access_token, decode_access_token, get_password_hash, verify_password
+from src.auth.oidc import verify_oidc_token
+from src.celery_app import ingest_file_task
 from src.db import connection as db_connection
 from src.db.connection import get_db, init_dbs
-from src.db.models import User, AuditLog, FailedIngestion
-from src.auth.jwt import get_password_hash, verify_password, create_access_token, decode_access_token
-from src.auth.oidc import verify_oidc_token
+from src.db.models import AuditLog, FailedIngestion, User
 from src.ingestion.parsers import validate_allowed_groups
-from src.ingestion.pipeline import IngestionPipeline, SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
+from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS, IngestionPipeline
+from src.retrieval.llm import LLMService, LLMServiceError
 from src.retrieval.search import SearchService
-from src.retrieval.llm import LLMService
-from src.celery_app import ingest_file_task
 
 # ==========================================
 # Logging Configuration
@@ -63,7 +44,19 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s"
 )
-logger = logging.getLogger("askthecompany.api")
+structlog.configure(
+    processors=[
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer(),
+    ],
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    cache_logger_on_first_use=True,
+)
+logger = structlog.get_logger("askthecompany.api")
 
 # ==========================================
 # Rate Limiter
@@ -99,15 +92,42 @@ def seed_bootstrap_admin() -> None:
         db.close()
 
 
+def seed_dev_demo_users() -> None:
+    """Creates the demo accounts from Config.DEMO_USERS, only when APP_ENV is 'dev'.
+
+    Passwords come from the environment. Accounts with no password, or with an .env.example
+    placeholder, are skipped, and existing users are never changed.
+    """
+    if Config.APP_ENV != "dev":
+        return
+    db = db_connection.SessionLocal()
+    try:
+        for username, password, groups in Config.DEMO_USERS:
+            if not username or not password or password.startswith("<") or password in Config._INSECURE_DEFAULTS:
+                continue
+            if db.query(User).filter(User.username == username).first():
+                continue
+            db.add(User(username=username, hashed_password=get_password_hash(password), groups=list(groups)))
+            db.commit()
+            logger.info("Seeded dev demo user '%s' (%s).", username, ", ".join(groups))
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Config.validate_runtime_secrets()
     logger.info("Initializing database schemas and vector collections...")
     init_dbs()
+    ensure_minio_bucket()
     seed_bootstrap_admin()
+    seed_dev_demo_users()
     logger.info("Application startup complete.")
     yield
     logger.info("Application shutdown.")
+
+# OAuth2 token type returned by /auth/token (RFC 6750); a scheme name, not a credential.
+BEARER_SCHEME = "bearer"
 
 app = FastAPI(
     title="AskTheCompany Enterprise API",
@@ -116,7 +136,15 @@ app = FastAPI(
     lifespan=lifespan
 )
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+def _on_rate_limit_exceeded(request: Request, exc: Exception) -> Response:
+    if not isinstance(exc, RateLimitExceeded):
+        raise exc
+    return _rate_limit_exceeded_handler(request, exc)
+
+
+app.add_exception_handler(RateLimitExceeded, _on_rate_limit_exceeded)
 
 # ==========================================
 # CORS Middleware for Next.js & UI
@@ -142,33 +170,51 @@ app.add_middleware(
 async def add_correlation_id_and_timing(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
     start_time = time.perf_counter()
-    
-    response: Response = await call_next(request)
-    
-    process_time = time.perf_counter() - start_time
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Process-Time-Ms"] = f"{process_time * 1000:.2f}"
-    return response
-
-# Instrument FastAPI with Prometheus if available
-if Instrumentator:
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+    )
     try:
-        Instrumentator().instrument(app).expose(app)
-    except Exception as e:
-        logger.warning(f"Prometheus instrumentator notice: {e}")
+        response: Response = await call_next(request)
+        process_time = time.perf_counter() - start_time
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Process-Time-Ms"] = f"{process_time * 1000:.2f}"
+        logger.info(
+            "http_request",
+            status_code=response.status_code,
+            duration_ms=round(process_time * 1000, 2),
+        )
+        return response
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+# Instrument FastAPI with Prometheus
+try:
+    Instrumentator().instrument(app).expose(app)
+except Exception as e:
+    logger.warning(f"Prometheus instrumentator notice: {e}")
 
 # ==========================================
 # MinIO Client
 # ==========================================
-minio_client = None
-if Minio:
+minio_client: Minio | None = None
+try:
+    minio_client = Minio(
+        Config.MINIO_ENDPOINT,
+        access_key=Config.MINIO_ACCESS_KEY,
+        secret_key=Config.MINIO_SECRET_KEY,
+        secure=Config.MINIO_SECURE
+    )
+except Exception as e:
+    logger.warning(f"MinIO client setup notice: {e}")
+
+
+def ensure_minio_bucket() -> None:
+    if not minio_client:
+        return
     try:
-        minio_client = Minio(
-            Config.MINIO_ENDPOINT,
-            access_key=Config.MINIO_ACCESS_KEY,
-            secret_key=Config.MINIO_SECRET_KEY,
-            secure=Config.MINIO_SECURE
-        )
         if not minio_client.bucket_exists("documents"):
             minio_client.make_bucket("documents")
     except Exception as e:
@@ -202,15 +248,15 @@ class UserRegister(BaseModel):
     password: str = Field(..., min_length=1, max_length=256)
 
 class UserUpdateGroups(BaseModel):
-    groups: List[str]
+    groups: list[str]
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000, description="Query text (max 2000 chars)")
 
 class QueryResponse(BaseModel):
     answer: str
-    citations: List[str]
-    retrieved_chunks: List[Dict[str, Any]]
+    citations: list[str]
+    retrieved_chunks: list[dict[str, Any]]
     cached: bool
 
 class FailedIngestionResponse(BaseModel):
@@ -225,7 +271,7 @@ class FailedIngestionResponse(BaseModel):
 # ==========================================
 # Authentication Dependency (Local JWT + OIDC)
 # ==========================================
-def _require_admin(user_payload: Dict[str, Any]) -> None:
+def _require_admin(user_payload: dict[str, Any]) -> None:
     groups = user_payload.get("groups", [])
     if not isinstance(groups, list) or "admin" not in groups:
         raise HTTPException(
@@ -234,7 +280,7 @@ def _require_admin(user_payload: Dict[str, Any]) -> None:
         )
 
 
-def _require_ingestor(user_payload: Dict[str, Any]) -> None:
+def _require_ingestor(user_payload: dict[str, Any]) -> None:
     groups = user_payload.get("groups", [])
     if not isinstance(groups, list) or not ({"admin", "ingestor"} & set(groups)):
         raise HTTPException(
@@ -243,7 +289,7 @@ def _require_ingestor(user_payload: Dict[str, Any]) -> None:
         )
 
 
-def _sanitize_filename(raw_name: Optional[str]) -> str:
+def _sanitize_filename(raw_name: str | None) -> str:
     base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
     sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
     if not sanitized:
@@ -264,7 +310,7 @@ def _verify_csrf_for_cookie(request: Request) -> None:
             )
 
 
-def _decode_token_payload(token: str) -> Dict[str, Any]:
+def _decode_token_payload(token: str) -> dict[str, Any]:
     if Config.AUTH_MODE == "oidc":
         return verify_oidc_token(token)
     return decode_access_token(token)
@@ -272,8 +318,8 @@ def _decode_token_payload(token: str) -> Dict[str, Any]:
 
 def get_current_user_payload(
     request: Request,
-    token: Optional[str] = Depends(oauth2_scheme_optional),
-) -> Dict[str, Any]:
+    token: str | None = Depends(oauth2_scheme_optional),
+) -> dict[str, Any]:
     used_cookie = False
     auth_token = token
     if not auth_token:
@@ -303,8 +349,8 @@ def get_current_user_payload(
 
 def get_optional_user_payload(
     request: Request,
-    token: Optional[str] = Depends(oauth2_scheme_optional),
-) -> Optional[Dict[str, Any]]:
+    token: str | None = Depends(oauth2_scheme_optional),
+) -> dict[str, Any] | None:
     if not token and not request.cookies.get(Config.AUTH_COOKIE_NAME):
         return None
     return get_current_user_payload(request, token)
@@ -318,7 +364,7 @@ def register(
     request: Request,
     user_data: UserRegister,
     db: Session = Depends(get_db),
-    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user_payload),
+    current_user: dict[str, Any] | None = Depends(get_optional_user_payload),
 ):
     if Config.AUTH_MODE == "oidc":
         raise HTTPException(
@@ -339,7 +385,7 @@ def register(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Username already registered"
         )
-    
+
     hashed_password = get_password_hash(user_data.password)
     user = User(
         username=user_data.username,
@@ -370,7 +416,7 @@ def login(
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-        
+
     access_token = create_access_token(
         data={"sub": user.username, "groups": user.groups}
     )
@@ -383,14 +429,14 @@ def login(
         path="/",
         max_age=60 * 60 * 24,
     )
-    return {"access_token": access_token, "token_type": "bearer", "groups": user.groups}
+    return {"access_token": access_token, "token_type": BEARER_SCHEME, "groups": user.groups}
 
 
 @app.post("/auth/logout", tags=["Authentication"])
 def logout(
     request: Request,
     response: Response,
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
 ):
     response.delete_cookie(
         key=Config.AUTH_COOKIE_NAME,
@@ -401,7 +447,7 @@ def logout(
 
 
 @app.get("/auth/me", tags=["Authentication"])
-def get_current_session(user_payload: Dict[str, Any] = Depends(get_current_user_payload)):
+def get_current_session(user_payload: dict[str, Any] = Depends(get_current_user_payload)):
     return {
         "username": user_payload.get("sub"),
         "groups": user_payload.get("groups", ["Public"]),
@@ -409,16 +455,16 @@ def get_current_session(user_payload: Dict[str, Any] = Depends(get_current_user_
 
 @app.put("/admin/users/{username}/groups", status_code=status.HTTP_200_OK, tags=["Administration"])
 def update_user_groups(
-    username: str, 
-    group_data: UserUpdateGroups, 
-    db: Session = Depends(get_db), 
+    username: str,
+    group_data: UserUpdateGroups,
+    db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user_payload)
 ):
     _require_admin(current_user)
     try:
         validated_groups = validate_allowed_groups(group_data.groups)
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     user = db.query(User).filter(User.username == username).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -429,17 +475,17 @@ def update_user_groups(
 # ==========================================
 # Health & Diagnostic Routes
 # ==========================================
-@app.get("/health", status_code=status.HTTP_200_OK, tags=["Monitoring"])
-def health_check(db: Session = Depends(get_db)):
-    health_status = {
+def _check_readiness(db: Session) -> dict[str, Any]:
+    health_status: dict[str, Any] = {
+        "status": "degraded",
         "postgres": False,
         "qdrant": False,
         "redis": False,
+        "llm": False,
         "inference_backend": Config.INFERENCE_BACKEND,
-        "auth_mode": Config.AUTH_MODE
+        "auth_mode": Config.AUTH_MODE,
     }
-    
-    # Check Postgres
+
     try:
         from sqlalchemy import text
         db.execute(text("SELECT 1"))
@@ -447,53 +493,83 @@ def health_check(db: Session = Depends(get_db)):
     except Exception as e:
         logger.warning(f"Postgres health check failed: {e}")
 
-    # Check Qdrant
     try:
-        from src.db.connection import qdrant_client
-        qdrant_client.get_collections()
+        db_connection.require_qdrant(db_connection.qdrant_client).get_collections()
         health_status["qdrant"] = True
     except Exception as e:
         logger.warning(f"Qdrant health check failed: {e}")
-        
-    # Check Redis
+
     try:
-        from src.retrieval.search import redis_client, redis_connected
-        if redis_connected and redis_client.ping():
+        import redis
+        redis_client = redis.from_url(Config.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        if redis_client.ping():
             health_status["redis"] = True
     except Exception as e:
         logger.warning(f"Redis health check failed: {e}")
-        
+
+    try:
+        import requests
+        if Config.INFERENCE_BACKEND == "vllm":
+            llm_url = f"{Config.VLLM_API_URL.rstrip('/')}/models"
+        else:
+            llm_url = f"{Config.OLLAMA_HOST.rstrip('/')}/api/tags"
+        resp = requests.get(llm_url, timeout=2)
+        resp.raise_for_status()
+        health_status["llm"] = True
+    except Exception as e:
+        logger.warning(f"LLM backend health check failed: {e}")
+
+    all_ready = (
+        health_status["postgres"]
+        and health_status["qdrant"]
+        and health_status["redis"]
+        and health_status["llm"]
+    )
+    health_status["status"] = "ready" if all_ready else "degraded"
     return health_status
+
+
+@app.get("/health/live", status_code=status.HTTP_200_OK, tags=["Monitoring"])
+def health_liveness():
+    return {"status": "alive"}
+
+
+@app.get("/health/ready", tags=["Monitoring"])
+@app.get("/health", tags=["Monitoring"])
+def health_readiness(db: Session = Depends(get_db)):
+    health_status = _check_readiness(db)
+    code = status.HTTP_200_OK if health_status["status"] == "ready" else status.HTTP_503_SERVICE_UNAVAILABLE
+    return JSONResponse(status_code=code, content=health_status)
 
 # ==========================================
 # Ingestion Endpoints (Async & Non-blocking)
 # ==========================================
 @app.post("/ingest", status_code=status.HTTP_200_OK, tags=["Ingestion"])
-async def trigger_ingestion(user_payload: Dict[str, Any] = Depends(get_current_user_payload)):
+async def trigger_ingestion(user_payload: dict[str, Any] = Depends(get_current_user_payload)):
     _require_ingestor(user_payload)
     try:
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
         seed_dir = os.path.join(project_root, 'data', 'seed')
-        
+
         source_mapping = {
             "confluence": "confluence",
             "slack": "slack",
             "excel": "excel",
             "pdfs": "pdf"
         }
-        
+
         task_ids = []
         for folder_name, source_type in source_mapping.items():
             folder_path = os.path.join(seed_dir, folder_name)
             if not os.path.exists(folder_path):
                 continue
-                
+
             for root, _, files in os.walk(folder_path):
                 for file in files:
                     filepath = os.path.join(root, file)
                     if file.startswith("~$") or file.startswith("temp_"):
                         continue
-                    
+
                     object_name = f"{uuid.uuid4()}_{file}"
                     if minio_client:
                         try:
@@ -501,24 +577,25 @@ async def trigger_ingestion(user_payload: Dict[str, Any] = Depends(get_current_u
                             await run_in_threadpool(minio_client.fput_object, "documents", object_name, filepath)
                         except Exception as e:
                             logger.warning(f"Failed to upload {file} to MinIO: {e}")
-                        
+
                     seed_groups = SEED_FILE_ACLS.get(file, SEED_SOURCE_DEFAULT_ACLS[source_type])
                     task = ingest_file_task.delay(filepath, source_type, seed_groups)
                     task_ids.append(task.id)
-                    
-        return {"status": "success", "message": f"Dispatched {len(task_ids)} ingestion tasks to Celery.", "tasks": task_ids}
+
+        message = f"Dispatched {len(task_ids)} ingestion tasks to Celery."
+        return {"status": "success", "message": message, "tasks": task_ids}
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Ingestion dispatch failed: {str(e)}"
-        )
+        ) from e
 
 @app.post("/ingest/file", status_code=status.HTTP_200_OK, tags=["Ingestion"])
 async def upload_and_ingest(
     request: Request,
     file: UploadFile = File(...),
-    allowed_groups: Optional[str] = Form(None),
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload)
+    allowed_groups: str | None = Form(None),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload)
 ):
     _require_ingestor(user_payload)
     temp_filepath = None
@@ -530,7 +607,7 @@ async def upload_and_ingest(
         try:
             validated_groups = validate_allowed_groups(raw_groups)
         except ValueError as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
 
         safe_filename = _sanitize_filename(file.filename)
         ext = os.path.splitext(safe_filename)[1].lower()
@@ -543,7 +620,10 @@ async def upload_and_ingest(
         }
         source_type = source_mapping.get(ext)
         if not source_type:
-            raise HTTPException(status_code=400, detail=f"Unsupported file extension {ext}. Supported: .pdf, .md, .json, .csv, .xlsx")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file extension {ext}. Supported: .pdf, .md, .json, .csv, .xlsx",
+            )
 
         # Stream upload to temp file while enforcing MAX_UPLOAD_BYTES
         total_bytes = 0
@@ -565,15 +645,17 @@ async def upload_and_ingest(
 
         def _upload_to_minio():
             if minio_client:
+                if not minio_client.bucket_exists("documents"):
+                    minio_client.make_bucket("documents")
                 minio_client.fput_object("documents", object_name, temp_filepath)
 
         await run_in_threadpool(_upload_to_minio)
-            
+
         # Dispatch Celery task with MinIO object URI and explicit ACLs
         task = ingest_file_task.delay(
             f"minio://documents/{object_name}", source_type, validated_groups
         )
-        
+
         return {
             "status": "success",
             "message": "File uploaded and ingestion task dispatched.",
@@ -586,7 +668,7 @@ async def upload_and_ingest(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Upload failed: {str(e)}"
-        )
+        ) from e
     finally:
         if temp_filepath and os.path.exists(temp_filepath):
             os.remove(temp_filepath)
@@ -599,76 +681,89 @@ async def upload_and_ingest(
 async def query_rag(
     request: Request,
     query_req: QueryRequest,
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
-    db: Session = Depends(get_db),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
     search: SearchService = Depends(get_search_service),
     llm: LLMService = Depends(get_llm_service)
 ):
     username = user_payload.get("sub", "unknown_user")
     user_groups = user_payload.get("groups", ["Public"])
     query_text = query_req.query
-    
+
     # 1. Semantic Cache Lookup (RedisVL)
     cached_answer = await run_in_threadpool(search.semantic_cache_lookup, query_text, user_groups)
     if cached_answer:
         def _record_cache_audit():
-            user_obj = db.query(User).filter(User.username == username).first()
-            user_id = user_obj.id if user_obj else None
-            audit_log = AuditLog(
-                user_id=user_id,
-                query=query_text,
-                response=cached_answer,
-                retrieved_chunks={"source": "semantic_cache"}
-            )
-            db.add(audit_log)
-            db.commit()
+            thread_db = db_connection.SessionLocal()
+            try:
+                user_obj = thread_db.query(User).filter(User.username == username).first()
+                user_id = user_obj.id if user_obj else None
+                audit_log = AuditLog(
+                    user_id=user_id,
+                    query=query_text,
+                    response=cached_answer,
+                    retrieved_chunks={"source": "semantic_cache"}
+                )
+                thread_db.add(audit_log)
+                thread_db.commit()
+            finally:
+                thread_db.close()
 
         await run_in_threadpool(_record_cache_audit)
-        
+
         return QueryResponse(
             answer=cached_answer,
             citations=[],
             retrieved_chunks=[],
             cached=True
         )
-        
+
     # 2. Hybrid Search with Vector ACL Filtering (Dense + Sparse + BGE-Reranker)
-    retrieved_chunks = await run_in_threadpool(search.search, query_text, user_groups, 5)
-    
     # 3. LLM Synthesis with Citation Validation & Confidence Gate
-    answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
-    
+    try:
+        retrieved_chunks = await run_in_threadpool(search.search, query_text, user_groups, 5)
+        answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
+    except LLMServiceError as exc:
+        logger.error(f"LLM backend unavailable during /query: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM service is currently unavailable. Please try again later.",
+        ) from exc
+
     # 4. Cache Response in Redis only when retrieval succeeded and answer was not refused
     if retrieved_chunks and citations and retrieved_chunks[0].get("rerank_score", 0.0) >= -3.0:
         effective_groups = sorted(set(user_groups) | {"Public"})
         await run_in_threadpool(search.semantic_cache_set, query_text, answer, effective_groups)
-    
-    # 5. Persist Audit Log in Postgres (non-blocking)
+
+    # 5. Persist Audit Log in Postgres (dedicated thread-local Session per worker)
     def _record_query_audit():
-        user_obj = db.query(User).filter(User.username == username).first()
-        user_id = user_obj.id if user_obj else None
-        
-        retrieved_metadata = [
-            {
-                "chunk_id": chunk.get("id"),
-                "filename": chunk.get("filename"),
-                "source_type": chunk.get("source_type"),
-                "allowed_groups": chunk.get("allowed_groups"),
-                "rerank_score": chunk.get("rerank_score")
-            } for chunk in retrieved_chunks
-        ]
-        
-        audit_log = AuditLog(
-            user_id=user_id,
-            query=query_text,
-            response=answer,
-            retrieved_chunks=retrieved_metadata
-        )
-        db.add(audit_log)
-        db.commit()
+        thread_db = db_connection.SessionLocal()
+        try:
+            user_obj = thread_db.query(User).filter(User.username == username).first()
+            user_id = user_obj.id if user_obj else None
+
+            retrieved_metadata = [
+                {
+                    "chunk_id": chunk.get("id"),
+                    "filename": chunk.get("filename"),
+                    "source_type": chunk.get("source_type"),
+                    "allowed_groups": chunk.get("allowed_groups"),
+                    "rerank_score": chunk.get("rerank_score")
+                } for chunk in retrieved_chunks
+            ]
+
+            audit_log = AuditLog(
+                user_id=user_id,
+                query=query_text,
+                response=answer,
+                retrieved_chunks=retrieved_metadata
+            )
+            thread_db.add(audit_log)
+            thread_db.commit()
+        finally:
+            thread_db.close()
 
     await run_in_threadpool(_record_query_audit)
-    
+
     return QueryResponse(
         answer=answer,
         citations=citations,
@@ -683,11 +778,11 @@ async def query_rag(
 def get_audit_logs(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(50, ge=1, le=500, description="Max records to return"),
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
     _require_admin(user_payload)
-        
+
     logs = db.query(AuditLog).order_by(AuditLog.timestamp.desc()).offset(skip).limit(limit).all()
     total = db.query(AuditLog).count()
     return {
@@ -709,21 +804,21 @@ def get_audit_logs(
 
 @app.get("/admin/dlq", status_code=status.HTTP_200_OK, tags=["Administration"])
 def get_dlq_records(
-    status_filter: Optional[str] = Query(None, description="Filter by status (FAILED, RETRIED, RESOLVED)"),
+    status_filter: str | None = Query(None, description="Filter by status (FAILED, RETRIED, RESOLVED)"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
     _require_admin(user_payload)
-    
+
     query = db.query(FailedIngestion)
     if status_filter:
         query = query.filter(FailedIngestion.status == status_filter.upper())
-        
+
     records = query.order_by(FailedIngestion.created_at.desc()).offset(skip).limit(limit).all()
     total = query.count()
-    
+
     return {
         "total": total,
         "skip": skip,
@@ -745,11 +840,11 @@ def get_dlq_records(
 @app.post("/admin/dlq/{dlq_id}/retry", status_code=status.HTTP_200_OK, tags=["Administration"])
 def retry_dlq_record(
     dlq_id: int,
-    user_payload: Dict[str, Any] = Depends(get_current_user_payload),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
     _require_admin(user_payload)
-        
+
     record = db.query(FailedIngestion).filter(FailedIngestion.id == dlq_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="DLQ record not found")
@@ -760,13 +855,13 @@ def retry_dlq_record(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"DLQ record lacks valid allowed_groups: {e}",
-        )
+        ) from e
 
     # Re-dispatch Celery task
     task = ingest_file_task.delay(record.filepath, record.source_type, validated_groups)
     record.status = "RETRIED"
     db.commit()
-    
+
     return {
         "status": "success",
         "message": f"Re-dispatched task {task.id} for {record.filepath}",

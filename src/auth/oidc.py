@@ -1,19 +1,12 @@
 import logging
-from typing import Any, Dict, List
+from typing import Any
+
+import jwt
+from jwt import PyJWKClient
 
 from config import Config
 
 logger = logging.getLogger(__name__)
-
-try:
-    import jwt
-    from jwt import PyJWKClient
-
-    HAS_PYJWT = True
-except ImportError:
-    HAS_PYJWT = False
-    jwt = None
-    PyJWKClient = None
 
 _jwks_client = None
 _jwks_issuer = None
@@ -21,7 +14,7 @@ _jwks_issuer = None
 
 def get_jwks_client():
     global _jwks_client, _jwks_issuer
-    if not HAS_PYJWT or not Config.OIDC_ISSUER_URL:
+    if not Config.OIDC_ISSUER_URL:
         return None
     issuer = Config.OIDC_ISSUER_URL.rstrip("/")
     if _jwks_client is None or _jwks_issuer != issuer:
@@ -36,12 +29,12 @@ def get_jwks_client():
     return _jwks_client
 
 
-def verify_oidc_token(token: str) -> Dict[str, Any]:
+def verify_oidc_token(token: str) -> dict[str, Any]:
     """
     Verifies an OIDC JWT against the configured Identity Provider JWKS endpoint.
     Fails closed (returns {}) on any missing config, JWKS failure, signature, issuer, or audience error.
     """
-    if not token or not HAS_PYJWT or not Config.OIDC_ISSUER_URL:
+    if not token or not Config.OIDC_ISSUER_URL:
         return {}
 
     expected_audience = Config.OIDC_AUDIENCE or Config.OIDC_CLIENT_ID
@@ -81,7 +74,7 @@ def verify_oidc_token(token: str) -> Dict[str, Any]:
         )
 
         # Extract groups/roles from standard OIDC list claims only
-        groups: List[str] = []
+        groups: list[str] = []
         for claim_key in ("groups", "roles"):
             claim_val = payload.get(claim_key)
             if isinstance(claim_val, list):

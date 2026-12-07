@@ -1,7 +1,8 @@
-import os
 import hashlib
 import logging
-from typing import Dict, List, Optional
+import os
+from typing import Any
+from urllib.parse import urlparse
 
 import redis
 from datasketch import MinHash, MinHashLSH
@@ -10,7 +11,7 @@ from qdrant_client.http import models as rest
 from sqlalchemy.orm import Session
 
 from config import Config
-from src.db.connection import SessionLocal, qdrant_client, COLLECTION_NAME, init_dbs
+from src.db.connection import COLLECTION_NAME, SessionLocal, init_dbs, qdrant_client, require_qdrant
 from src.db.models import Document, DocumentChunk
 from src.ingestion.parsers import (
     ConfluenceParser,
@@ -21,14 +22,14 @@ from src.ingestion.parsers import (
     validate_allowed_groups,
 )
 
-SEED_FILE_ACLS: Dict[str, List[str]] = {
+SEED_FILE_ACLS: dict[str, list[str]] = {
     "sample_policy.md": ["HR", "Management"],
     "employee_salary_bands.csv": ["HR", "Management", "Finance"],
     "employee_handbook.pdf": ["Public"],
     "slack_export.json": ["Public"],
 }
 
-SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
+SEED_SOURCE_DEFAULT_ACLS: dict[str, list[str]] = {
     "confluence": ["HR", "Management"],
     "excel": ["HR", "Management", "Finance"],
     "pdf": ["Public"],
@@ -37,17 +38,40 @@ SEED_SOURCE_DEFAULT_ACLS: Dict[str, List[str]] = {
 
 logger = logging.getLogger(__name__)
 
+def build_lsh_redis_config(redis_url: str) -> dict[str, Any]:
+    """Parse REDIS_URL (auth, custom port, db, TLS) into datasketch Redis storage parameters."""
+    parsed = urlparse(redis_url)
+    cfg: dict[str, Any] = {
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 6379,
+    }
+    path_db = (parsed.path or "").lstrip("/")
+    if path_db.isdigit():
+        cfg["db"] = int(path_db)
+    if parsed.password:
+        cfg["password"] = parsed.password
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.scheme == "rediss":
+        cfg["ssl"] = True
+    return cfg
+
+
+def _is_same_document_lsh_key(key: Any, source_type: str, filename: str) -> bool:
+    key_str = key.decode("utf-8", errors="ignore") if isinstance(key, bytes) else str(key)
+    return key_str.startswith(f"{source_type}:{filename}:") or key_str.startswith(f"{filename}_")
+
+
 # Initialize Redis client for LSH storage
 try:
     redis_client = redis.from_url(Config.REDIS_URL)
-    # Configure LSH to use redis
     lsh = MinHashLSH(
-        threshold=0.9, 
-        num_perm=128, 
+        threshold=0.9,
+        num_perm=128,
         storage_config={
-            'type': 'redis', 
-            'redis': {'host': Config.REDIS_URL.split("://")[1].split(":")[0], 'port': 6379}
-        }
+            "type": "redis",
+            "redis": build_lsh_redis_config(Config.REDIS_URL),
+        },
     )
 except Exception as e:
     logger.error(f"Failed to initialize MinHashLSH with Redis: {e}")
@@ -62,7 +86,7 @@ class IngestionPipeline:
         # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
         # use_fp16=False is safer for CPU inference
         self.model = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
-        
+
         self.parsers = {
             "confluence": ConfluenceParser(),
             "slack": SlackParser(),
@@ -77,17 +101,19 @@ class IngestionPipeline:
 
     def get_sparse_vector(self, lexical_weights: dict) -> rest.SparseVector:
         """Convert lexical weights from BGE-M3 into a Qdrant SparseVector."""
-        indices = []
-        values = []
+        aggregated: dict[int, float] = {}
         for token, weight in lexical_weights.items():
             idx = self.hash_token(str(token))
-            indices.append(idx)
-            values.append(float(weight))
-            
+            w = float(weight)
+            if idx in aggregated:
+                aggregated[idx] = max(aggregated[idx], w)
+            else:
+                aggregated[idx] = w
+
         # Qdrant requires sparse vector indices to be unique and sorted
-        if indices:
-            sorted_pairs = sorted(zip(indices, values))
-            indices, values = zip(*sorted_pairs)
+        if aggregated:
+            sorted_pairs = sorted(aggregated.items())
+            indices, values = zip(*sorted_pairs, strict=True)
             return rest.SparseVector(indices=list(indices), values=list(values))
         return rest.SparseVector(indices=[], values=[])
 
@@ -96,181 +122,250 @@ class IngestionPipeline:
         db: Session,
         filepath: str,
         source_type: str,
-        allowed_groups: Optional[List[str]] = None,
+        allowed_groups: list[str] | None = None,
     ):
         validated_groups = validate_allowed_groups(allowed_groups)
         is_temp = False
         actual_filepath = filepath
         filename = os.path.basename(filepath)
-        
-        if filepath.startswith("minio://"):
-            parts = filepath.replace("minio://", "").split("/")
-            bucket_name = parts[0]
-            object_name = "/".join(parts[1:])
-            filename = object_name
-            
-            import tempfile
-            from minio import Minio
-            from config import Config
-            minio_client = Minio(
-                Config.MINIO_ENDPOINT,
-                access_key=Config.MINIO_ACCESS_KEY,
-                secret_key=Config.MINIO_SECRET_KEY,
-                secure=Config.MINIO_SECURE
-            )
-            _, ext = os.path.splitext(object_name)
-            temp_fd, temp_path = tempfile.mkstemp(suffix=ext)
-            os.close(temp_fd)
-            minio_client.fget_object(bucket_name, object_name, temp_path)
-            actual_filepath = temp_path
-            is_temp = True
 
-        logger.info(f"Parsing {filename} ({source_type})...")
-        
-        parser = self.parsers.get(source_type)
-        if not parser:
-            logger.error(f"No parser found for source type: {source_type}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
         try:
-            chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
-        except Exception as e:
-            logger.error(f"Failed to parse {filename}: {e}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        if not chunks_data:
-            logger.warning(f"No text extracted from {filename}")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        # MinHash Deduplication
-        unique_chunks_data = []
-        for chunk in chunks_data:
-            text = chunk["text_content"]
-            m = MinHash(num_perm=128)
-            for word in text.split():
-                m.update(word.encode('utf8'))
-            
-            # Check if duplicate exists
-            is_duplicate = False
-            if lsh:
-                result = lsh.query(m)
-                if len(result) > 0:
-                    is_duplicate = True
-                    logger.info(f"Duplicate chunk found and skipped: {result[0]}")
-            
-            if not is_duplicate:
-                unique_chunks_data.append(chunk)
-                if lsh:
-                    # Insert into LSH using a unique key
-                    lsh_key = f"{filename}_{chunk['chunk_index']}"
-                    lsh.insert(lsh_key, m)
-                    
-        chunks_data = unique_chunks_data
-        
-        if not chunks_data:
-            logger.warning(f"No unique chunks found in {filename} after deduplication.")
-            if is_temp:
-                os.remove(actual_filepath)
-            return
-            
-        logger.info(f"Extracted {len(chunks_data)} chunks. Generating embeddings...")
-        
-        # Extract text contents for embedding generation
-        texts = [c["text_content"] for c in chunks_data]
-        
-        # Compute embeddings in a single pass
-        embeddings_output = self.model.encode(
-            texts,
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False,
-            batch_size=1,
-            max_length=512
-        )
-        
-        dense_vecs = embeddings_output['dense_vecs']
-        sparse_vecs = embeddings_output['lexical_weights']
-        
-        # 1. Save Document metadata in PostgreSQL (Versioning)
-        existing_doc = db.query(Document).filter(Document.filename == filename, Document.source_type == source_type).order_by(Document.version.desc()).first()
-        
-        new_version = 1
-        if existing_doc:
-            new_version = existing_doc.version + 1
-            existing_doc.is_active = 0
-            db.commit()
-            
-        doc = Document(
-            filename=filename,
-            source_type=source_type,
-            filepath=filepath, # Keep the original reference path
-            version=new_version,
-            is_active=1
-        )
-        db.add(doc)
-        db.commit()
-        db.refresh(doc)
-        
-        # 2. Save Chunks in PostgreSQL & Qdrant
-        points = []
-        for idx, chunk_data in enumerate(chunks_data):
-            # Save chunk to Postgres to get a unique ID
-            db_chunk = DocumentChunk(
-                document_id=doc.id,
-                chunk_index=chunk_data["chunk_index"],
-                text_content=chunk_data["text_content"],
-                allowed_groups=chunk_data["allowed_groups"]
-            )
-            db.add(db_chunk)
-            db.flush() # Batch DB insert instead of commit
-            
-            # Prepare Qdrant sparse vector
-            qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
-            
-            # Prepare Qdrant point
-            point = rest.PointStruct(
-                id=db_chunk.id,
-                vector={
-                    "": dense_vecs[idx].tolist(),  # Default dense vector
-                    "text-sparse": qdrant_sparse  # Sparse vector
-                },
-                payload={
-                    "chunk_id": db_chunk.id,
-                    "document_id": doc.id,
-                    "filename": filename,
-                    "source_type": source_type,
-                    "text": chunk_data["text_content"],
-                    "allowed_groups": chunk_data["allowed_groups"]
-                }
-            )
-            points.append(point)
-            
-        # Upsert points into Qdrant
-        if points:
-            qdrant_client.upsert(
-                collection_name=COLLECTION_NAME,
-                points=points
-            )
-            logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
-            
-        db.commit() # Single commit for all chunks
-        if is_temp: 
+            if filepath.startswith("minio://"):
+                parts = filepath.replace("minio://", "").split("/")
+                bucket_name = parts[0]
+                object_name = "/".join(parts[1:])
+                filename = object_name
+
+                import tempfile
+
+                from minio import Minio
+                minio_client = Minio(
+                    Config.MINIO_ENDPOINT,
+                    access_key=Config.MINIO_ACCESS_KEY,
+                    secret_key=Config.MINIO_SECRET_KEY,
+                    secure=Config.MINIO_SECURE
+                )
+                _, ext = os.path.splitext(object_name)
+                temp_fd, temp_path = tempfile.mkstemp(suffix=ext)
+                os.close(temp_fd)
+                is_temp = True
+                actual_filepath = temp_path
+                minio_client.fget_object(bucket_name, object_name, temp_path)
+
+            logger.info(f"Parsing {filename} ({source_type})...")
+
+            parser = self.parsers.get(source_type)
+            if not parser:
+                logger.error(f"No parser found for source type: {source_type}")
+                raise ValueError(f"No parser found for source type: {source_type}")
+
             try:
-                os.remove(actual_filepath)
+                chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
             except Exception as e:
-                logger.warning(f"Could not remove temp file {actual_filepath}: {e}")
+                logger.error(f"Failed to parse {filename}: {e}")
+                raise
+
+            if not chunks_data:
+                logger.warning(f"No text extracted from {filename}")
+                return
+
+            # MinHash Deduplication (allow updates to the same document; dedup across other docs)
+            unique_chunks_data = []
+            pending_lsh = []
+            for chunk in chunks_data:
+                text = chunk["text_content"]
+                m = MinHash(num_perm=128)
+                for word in text.split():
+                    m.update(word.encode("utf8"))
+
+                is_duplicate = False
+                if lsh:
+                    result = lsh.query(m)
+                    other_matches = [
+                        k for k in result if not _is_same_document_lsh_key(k, source_type, filename)
+                    ]
+                    if other_matches:
+                        is_duplicate = True
+                        logger.info(f"Duplicate chunk found and skipped: {other_matches[0]}")
+
+                if not is_duplicate:
+                    unique_chunks_data.append(chunk)
+                    pending_lsh.append((chunk, m))
+
+            chunks_data = unique_chunks_data
+
+            if not chunks_data:
+                logger.warning(f"No unique chunks found in {filename} after deduplication.")
+                return
+
+            logger.info(f"Extracted {len(chunks_data)} chunks. Generating embeddings...")
+
+            # Extract text contents for embedding generation
+            texts = [c["text_content"] for c in chunks_data]
+
+            # Compute embeddings in configured batches
+            embeddings_output = self.model.encode(
+                texts,
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=False,
+                batch_size=Config.EMBEDDING_BATCH_SIZE,
+                max_length=512
+            )
+
+            dense_vecs = embeddings_output['dense_vecs']
+            sparse_vecs = embeddings_output['lexical_weights']
+
+            # 1. Stage Document & Chunks in a single transaction until Qdrant succeeds
+            latest_doc = db.query(Document).filter(
+                Document.filename == filename,
+                Document.source_type == source_type,
+            ).order_by(Document.version.desc()).first()
+            prior_active_docs = db.query(Document).filter(
+                Document.filename == filename,
+                Document.source_type == source_type,
+                Document.is_active == 1,
+            ).all()
+            prior_active_ids = [d.id for d in prior_active_docs]
+            prior_lsh_keys = [
+                old_key
+                for old_doc in prior_active_docs
+                for old_chunk in getattr(old_doc, "chunks", [])
+                for old_key in (
+                    f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
+                    f"{filename}_{old_chunk.chunk_index}",
+                )
+            ]
+
+            new_version = (latest_doc.version + 1) if latest_doc else 1
+            upserted_to_qdrant = False
+            doc = Document(
+                filename=filename,
+                source_type=source_type,
+                filepath=filepath, # Keep the original reference path
+                version=new_version,
+                is_active=1
+            )
+            try:
+                for old_doc in prior_active_docs:
+                    old_doc.is_active = 0
+                db.add(doc)
+                db.flush()
+
+                # 2. Save Chunks in PostgreSQL & prepare Qdrant points
+                points = []
+                for idx, chunk_data in enumerate(chunks_data):
+                    db_chunk = DocumentChunk(
+                        document_id=doc.id,
+                        chunk_index=chunk_data["chunk_index"],
+                        text_content=chunk_data["text_content"],
+                        allowed_groups=chunk_data["allowed_groups"]
+                    )
+                    db.add(db_chunk)
+                    db.flush() # Populate chunk ID within uncommitted transaction
+
+                    qdrant_sparse = self.get_sparse_vector(sparse_vecs[idx])
+                    points.append(
+                        rest.PointStruct(
+                            id=db_chunk.id,
+                            vector={
+                                "": dense_vecs[idx].tolist(),
+                                "text-sparse": qdrant_sparse
+                            },
+                            payload={
+                                "chunk_id": db_chunk.id,
+                                "document_id": doc.id,
+                                "filename": filename,
+                                "source_type": source_type,
+                                "is_active": True,
+                                "text": chunk_data["text_content"],
+                                "allowed_groups": chunk_data["allowed_groups"]
+                            }
+                        )
+                    )
+
+                # Upsert points into Qdrant before committing Postgres
+                if points:
+                    require_qdrant(qdrant_client).upsert(
+                        collection_name=COLLECTION_NAME,
+                        points=points
+                    )
+                    upserted_to_qdrant = True
+                    logger.info(f"Successfully ingested {len(points)} chunks into Postgres and Qdrant.")
+
+                # Tombstone prior Qdrant chunks and evict stale semantic cache entries
+                if prior_active_ids:
+                    require_qdrant(qdrant_client).set_payload(
+                        collection_name=COLLECTION_NAME,
+                        payload={"is_active": False},
+                        points=rest.FilterSelector(
+                            filter=rest.Filter(
+                                must=[
+                                    rest.FieldCondition(
+                                        key="document_id",
+                                        match=rest.MatchAny(any=prior_active_ids),
+                                    )
+                                ]
+                            )
+                        ),
+                    )
+                    if redis_client:
+                        try:
+                            cache_keys = list(redis_client.scan_iter("cache:*"))
+                            if cache_keys:
+                                redis_client.delete(*cache_keys)
+                        except Exception as cache_err:
+                            logger.warning(f"Failed to evict semantic cache on document update: {cache_err}")
+
+                db.commit() # Single atomic commit after Qdrant writes succeed
+            except Exception:
+                db.rollback()
+                if upserted_to_qdrant and doc.id is not None:
+                    try:
+                        require_qdrant(qdrant_client).delete(
+                            collection_name=COLLECTION_NAME,
+                            points_selector=rest.FilterSelector(
+                                filter=rest.Filter(
+                                    must=[
+                                        rest.FieldCondition(
+                                            key="document_id",
+                                            match=rest.MatchValue(value=doc.id),
+                                        )
+                                    ]
+                                )
+                            ),
+                        )
+                    except Exception as comp_err:
+                        logger.error(f"Compensation delete in Qdrant failed for doc {doc.id}: {comp_err}")
+                raise
+
+            if lsh:
+                # Evict prior version LSH keys and insert current active version keys
+                for old_key in prior_lsh_keys:
+                    try:
+                        if old_key in lsh:
+                            lsh.remove(old_key)
+                    except Exception as lsh_err:
+                        logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
+                for chunk, m in pending_lsh:
+                    lsh_key = f"{source_type}:{filename}:v{new_version}:{chunk['chunk_index']}"
+                    try:
+                        if lsh_key not in lsh:
+                            lsh.insert(lsh_key, m)
+                    except Exception as lsh_err:
+                        logger.warning(f"Could not insert LSH key {lsh_key}: {lsh_err}")
+        finally:
+            if is_temp and os.path.exists(actual_filepath):
+                try:
+                    os.remove(actual_filepath)
+                except Exception as e:
+                    logger.warning(f"Could not remove temp file {actual_filepath}: {e}")
 
     def run_ingestion(self, data_dir: str):
         db = SessionLocal()
         try:
             init_dbs()
-            
+
             # Subdirectories map to source types
             source_mapping = {
                 "confluence": "confluence",
@@ -278,12 +373,12 @@ class IngestionPipeline:
                 "excel": "excel",
                 "pdfs": "pdf"
             }
-            
+
             for folder_name, source_type in source_mapping.items():
                 folder_path = os.path.join(data_dir, folder_name)
                 if not os.path.exists(folder_path):
                     continue
-                    
+
                 for root, _, files in os.walk(folder_path):
                     for file in files:
                         filepath = os.path.join(root, file)

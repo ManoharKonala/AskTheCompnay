@@ -2,16 +2,21 @@ version: '3.8'
 
 services:
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.15.4
     ports:
       - "6333:6333"
       - "6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: always
 
   postgres:
-    image: postgres:15-alpine
+    image: postgres:15.10-alpine
     environment:
       POSTGRES_USER: askthecompany
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -20,18 +25,28 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U askthecompany -d askthecompany"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: always
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.1-alpine
     ports:
       - "6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: always
 
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
@@ -41,24 +56,26 @@ services:
       - "9001:9001"
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: always
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.12
     ports:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
-    dns:
-      - 8.8.8.8
-      - 8.8.4.4
     restart: always
 
   # ==========================================
   # Optional: Enterprise OIDC Identity Provider (Keycloak)
   # ==========================================
   keycloak:
-    image: quay.io/keycloak/keycloak:24.0
+    image: quay.io/keycloak/keycloak:24.0.5
     command: start-dev
     environment:
       KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-kcadmin}
@@ -79,7 +96,7 @@ services:
   # Uncomment when NVIDIA Container Toolkit is available
   # ==========================================
   # vllm:
-  #   image: vllm/vllm-openai:latest
+  #   image: vllm/vllm-openai:v0.6.6.post1
   #   command: --model meta-llama/Meta-Llama-3.1-8B-Instruct --port 8000 --gpu-memory-utilization 0.9
   #   ports:
   #     - "8001:8000"
@@ -95,7 +112,7 @@ services:
   #   restart: unless-stopped
 
   langfuse:
-    image: langfuse/langfuse:2
+    image: langfuse/langfuse:2.95.1
     depends_on:
       - postgres
     ports:
@@ -108,7 +125,7 @@ services:
     restart: always
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v2.55.1
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
@@ -116,7 +133,7 @@ services:
     restart: always
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.3.1
     depends_on:
       - prometheus
     ports:
@@ -143,12 +160,26 @@ services:
       - OLLAMA_HOST=http://ollama:11434
       - AUTH_MODE=${AUTH_MODE:-local}
       - INFERENCE_BACKEND=${INFERENCE_BACKEND:-ollama}
+      - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse:3000}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
     depends_on:
-      - postgres
-      - qdrant
-      - redis
-      - minio
-      - ollama
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      ollama:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
     restart: always
 
   celery-worker:
@@ -166,9 +197,31 @@ services:
       - OLLAMA_HOST=http://ollama:11434
       - INFERENCE_BACKEND=${INFERENCE_BACKEND:-ollama}
     depends_on:
-      - redis
-      - postgres
-      - qdrant
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: always
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_DEMO_MODE: ${NEXT_PUBLIC_DEMO_MODE:-false}
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     restart: always
 
   streamlit:
@@ -181,7 +234,14 @@ services:
     environment:
       - API_URL=http://api:8000
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8501/_stcore/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     restart: always
 
 volumes:
