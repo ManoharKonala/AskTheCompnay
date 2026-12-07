@@ -22,7 +22,7 @@ export interface AuditLogItem {
   query: string;
   response: string;
   timestamp: string;
-  retrieved_chunks: any;
+  retrieved_chunks: unknown;
 }
 
 export interface DLQRecord {
@@ -41,6 +41,11 @@ export interface SessionUser {
 }
 
 const CSRF_HEADER = { "X-Requested-With": "XMLHttpRequest" };
+
+/** The message of a thrown value, or `fallback` when it has none. */
+export function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
 
 export function getStoredUser(): SessionUser | null {
   if (typeof window === "undefined") return null;
@@ -162,7 +167,7 @@ export async function uploadAndIngest(file: File, allowedGroups: string[]) {
   return res.json();
 }
 
-export async function fetchAuditLogs(limit = 50) {
+export async function fetchAuditLogs(limit = 50): Promise<{ logs: AuditLogItem[]; total: number }> {
   const res = await fetch(`${API_URL}/admin/logs?limit=${limit}`, {
     credentials: "include",
   });
@@ -171,7 +176,7 @@ export async function fetchAuditLogs(limit = 50) {
   return res.json();
 }
 
-export async function fetchDLQRecords() {
+export async function fetchDLQRecords(): Promise<{ records: DLQRecord[]; total: number }> {
   const res = await fetch(`${API_URL}/admin/dlq`, {
     credentials: "include",
   });

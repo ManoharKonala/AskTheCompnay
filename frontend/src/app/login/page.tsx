@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { loginUser, logoutUser, setStoredSession } from "@/lib/api";
+import { loginUser, logoutUser, setStoredSession, errorMessage } from "@/lib/api";
 import { useRouter } from "next/navigation";
 
 const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
@@ -56,8 +56,8 @@ export default function LoginPage() {
       setStoredSession(username, data.groups || ["Public"]);
       setSuccess(`Logged in as ${username}`);
       setTimeout(() => router.push("/"), 800);
-    } catch (err: any) {
-      setError(err.message || "Authentication failed");
+    } catch (err) {
+      setError(errorMessage(err, "Authentication failed"));
     } finally {
       setLoading(false);
     }
@@ -185,7 +185,7 @@ export default function LoginPage() {
               <span>🏢</span> Enterprise SSO (OIDC)
             </h2>
             <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-              Connect to your organization's Identity Provider (Keycloak, Okta, Ping, or Azure Active Directory) via standard OpenID Connect protocols.
+              Connect to your organization&apos;s Identity Provider (Keycloak, Okta, Ping, or Azure Active Directory) via standard OpenID Connect protocols.
             </p>
             <div className="mt-4 p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-400 font-mono space-y-1">
               <div>AUTH_MODE: {process.env.NEXT_PUBLIC_AUTH_MODE || "local"}</div>

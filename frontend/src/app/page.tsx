@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { queryRAG, fetchCurrentUser, getStoredUser, QueryResponse, RetrievedChunk } from "@/lib/api";
+import { queryRAG, fetchCurrentUser, getStoredUser, errorMessage, QueryResponse, RetrievedChunk } from "@/lib/api";
 import Link from "next/link";
 
 export default function SearchPage() {
@@ -11,11 +11,12 @@ export default function SearchPage() {
   const [result, setResult] = useState<QueryResponse | null>(null);
   const [user, setUser] = useState<{ username: string; groups: string[] } | null>(null);
 
+  // The server session (HttpOnly cookie) is the source of truth: a rejected session clears the
+  // stored user. The stored user only fills in when the API can't be reached at all.
   useEffect(() => {
-    setUser(getStoredUser());
-    fetchCurrentUser().then((u) => {
-      if (u) setUser(u);
-    });
+    fetchCurrentUser()
+      .then((u) => setUser(u))
+      .catch(() => setUser(getStoredUser()));
   }, []);
 
   const handleSearch = async (e?: React.FormEvent) => {
@@ -31,8 +32,8 @@ export default function SearchPage() {
     try {
       const data = await queryRAG(query);
       setResult(data);
-    } catch (err: any) {
-      setError(err.message || "Search failed");
+    } catch (err) {
+      setError(errorMessage(err, "Search failed"));
     } finally {
       setLoading(false);
     }
