@@ -74,6 +74,20 @@ class Config:
     OIDC_ISSUER_URL = os.getenv("OIDC_ISSUER_URL", "http://localhost:8080/realms/askthecompany")
     OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "askthecompany-app")
     OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", None)
+    # Token claims that carry group names (dotted paths, e.g. "realm_access.roles"); nothing else is read.
+    OIDC_GROUP_CLAIMS = tuple(
+        c.strip() for c in (os.getenv("OIDC_GROUP_CLAIMS") or "groups").split(",") if c.strip()
+    )
+    # Groups an IdP may grant; anything else in the token is dropped. Defaults to the ACL groups + ingestor.
+    OIDC_ALLOWED_GROUPS = tuple(
+        g.strip()
+        for g in (os.getenv("OIDC_ALLOWED_GROUPS") or ",".join((*KNOWN_ACL_GROUPS, "ingestor"))).split(",")
+        if g.strip()
+    )
+    # When set, only users with a verified email in these domains may sign in at all.
+    OIDC_ALLOWED_EMAIL_DOMAINS = tuple(
+        d.strip().lower() for d in os.getenv("OIDC_ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()
+    )
 
     # CORS Origins for Next.js and Streamlit
     CORS_ORIGINS = [

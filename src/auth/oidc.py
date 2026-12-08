@@ -29,6 +29,48 @@ def get_jwks_client():
     return _jwks_client
 
 
+def _claim(payload: dict[str, Any], path: str) -> Any:
+    """Value of a dotted claim path such as "realm_access.roles", or None."""
+    value: Any = payload
+    for part in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def map_groups(payload: dict[str, Any]) -> list[str]:
+    """Groups from the configured claims only, limited to Config.OIDC_ALLOWED_GROUPS, plus Public."""
+    allowed = set(Config.OIDC_ALLOWED_GROUPS)
+    groups = {"Public"}
+    dropped = set()
+    for claim_path in Config.OIDC_GROUP_CLAIMS:
+        values = _claim(payload, claim_path)
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            name = value.strip()
+            if name in allowed:
+                groups.add(name)
+            else:
+                dropped.add(name)
+    if dropped:
+        logger.info(f"OIDC groups not in OIDC_ALLOWED_GROUPS were ignored: {sorted(dropped)}")
+    return sorted(groups)
+
+
+def email_domain_allowed(payload: dict[str, Any]) -> bool:
+    """True when no domain allowlist is set, or the token has a verified email in an allowed domain."""
+    if not Config.OIDC_ALLOWED_EMAIL_DOMAINS:
+        return True
+    email = payload.get("email")
+    if payload.get("email_verified") is not True or not isinstance(email, str) or "@" not in email:
+        return False
+    return email.rsplit("@", 1)[1].lower() in Config.OIDC_ALLOWED_EMAIL_DOMAINS
+
+
 def verify_oidc_token(token: str) -> dict[str, Any]:
     """
     Verifies an OIDC JWT against the configured Identity Provider JWKS endpoint.
@@ -67,31 +109,19 @@ def verify_oidc_token(token: str) -> dict[str, Any]:
         if not isinstance(sub, str) or not sub.strip():
             return {}
 
+        if not email_domain_allowed(payload):
+            logger.warning("OIDC login rejected: email is unverified or outside OIDC_ALLOWED_EMAIL_DOMAINS")
+            return {}
+
         username = (
             payload.get("preferred_username")
             or payload.get("email")
             or sub
         )
 
-        # Extract groups/roles from standard OIDC list claims only
-        groups: list[str] = []
-        for claim_key in ("groups", "roles"):
-            claim_val = payload.get(claim_key)
-            if isinstance(claim_val, list):
-                groups.extend(str(g).strip() for g in claim_val if isinstance(g, str) and g.strip())
-
-        realm_access = payload.get("realm_access")
-        if isinstance(realm_access, dict):
-            realm_roles = realm_access.get("roles", [])
-            if isinstance(realm_roles, list):
-                groups.extend(str(r).strip() for r in realm_roles if isinstance(r, str) and r.strip())
-
-        if "Public" not in groups:
-            groups.append("Public")
-
         return {
             "sub": username,
-            "groups": sorted(set(groups)),
+            "groups": map_groups(payload),
             "email": payload.get("email"),
             "auth_type": "oidc",
             "raw_payload": payload,

@@ -1,3 +1,4 @@
+import datetime
 import logging
 import os
 import re
@@ -483,6 +484,42 @@ def login(
         max_age=60 * 60 * 24,
     )
     return {"access_token": access_token, "token_type": BEARER_SCHEME, "groups": user.groups}
+
+
+@app.post("/auth/oidc/session", tags=["Authentication"])
+@limiter.limit("10/minute")
+def create_oidc_session(
+    request: Request,
+    response: Response,
+    token: str | None = Depends(oauth2_scheme_optional),
+):
+    """Turns an IdP access token (from the frontend's Authorization Code + PKCE flow) into the
+    same HttpOnly session cookie local logins get. The token is verified first; the cookie
+    expires with it."""
+    if Config.AUTH_MODE != "oidc":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="SSO sessions are only available when AUTH_MODE=oidc.",
+        )
+    payload = verify_oidc_token(token or "")
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate the identity provider token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    expires_at = int(payload["raw_payload"]["exp"])
+    max_age = max(0, expires_at - int(datetime.datetime.now(datetime.UTC).timestamp()))
+    response.set_cookie(
+        key=Config.AUTH_COOKIE_NAME,
+        value=token or "",
+        httponly=True,
+        secure=Config.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+    return {"username": payload["sub"], "groups": payload["groups"]}
 
 
 @app.post("/auth/logout", tags=["Authentication"])
