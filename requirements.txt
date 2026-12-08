@@ -6,9 +6,9 @@ streamlit>=1.30.0
 python-multipart>=0.0.9
 
 # Models & Embeddings
-sentence-transformers>=2.6.0,<4.0.0
+sentence-transformers>=5.6.0,<7.0.0  # >=5.6.0 for a security fix (F-032)
 FlagEmbedding>=1.2.10,<2.0.0    # BGE-M3 and BGE-Reranker
-transformers>=4.44.0,<5.0.0
+transformers>=5.10.0,<6.0.0         # >=5.10.0 for security fixes (F-032)
 torch>=2.2.0
 
 # Databases & Infrastructure
