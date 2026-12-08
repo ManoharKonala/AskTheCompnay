@@ -1,10 +1,12 @@
 from unittest.mock import MagicMock, patch
 
+from tests.conftest import BOOTSTRAP_ADMIN_PASSWORD
+
 
 def _bootstrap_admin_headers(client):
     token = client.post(
         "/auth/token",
-        data={"username": "bootstrap_admin", "password": "BootstrapPass123!"},
+        data={"username": "bootstrap_admin", "password": BOOTSTRAP_ADMIN_PASSWORD},
     ).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 
@@ -433,7 +435,7 @@ def test_f014_cookie_auth_csrf_guard_and_logout(client):
     # Login sets HttpOnly cookie and keeps Bearer response
     login_res = client.post(
         "/auth/token",
-        data={"username": "bootstrap_admin", "password": "BootstrapPass123!"},
+        data={"username": "bootstrap_admin", "password": BOOTSTRAP_ADMIN_PASSWORD},
     )
     assert login_res.status_code == 200
     set_cookie = login_res.headers.get("set-cookie", "")

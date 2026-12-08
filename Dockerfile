@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
 
 # Install Python dependencies first (Docker layer caching)
 COPY requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.lock && \
+RUN pip install --no-cache-dir -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu && \
     python -m spacy download en_core_web_sm
 
 # Copy application code

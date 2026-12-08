@@ -1,4 +1,5 @@
 import os
+import secrets
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -7,6 +8,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
+# Test-only credentials, generated per run so no secret-shaped literal is committed.
+BOOTSTRAP_ADMIN_PASSWORD = secrets.token_urlsafe(16)
+
 
 # Ensure project root is in path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -39,11 +44,11 @@ def init_test_db(monkeypatch):
     monkeypatch.setattr(db_conn, "engine", engine)
     monkeypatch.setattr(db_conn, "SessionLocal", TestingSessionLocal)
     monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_USER", "bootstrap_admin")
-    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", "BootstrapPass123!")
-    monkeypatch.setattr(Config, "JWT_SECRET", "test_jwt_secret_at_least_32_chars_long")
-    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", "TestPostgresPass123!")
-    monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", "test_minio_access_key")
-    monkeypatch.setattr(Config, "MINIO_SECRET_KEY", "test_minio_secret_key")
+    monkeypatch.setattr(Config, "BOOTSTRAP_ADMIN_PASSWORD", BOOTSTRAP_ADMIN_PASSWORD)
+    monkeypatch.setattr(Config, "JWT_SECRET", secrets.token_urlsafe(32))
+    monkeypatch.setattr(Config, "POSTGRES_PASSWORD", secrets.token_urlsafe(16))
+    monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", secrets.token_urlsafe(16))
+    monkeypatch.setattr(Config, "MINIO_SECRET_KEY", secrets.token_urlsafe(24))
 
     Base.metadata.create_all(bind=engine)
     yield
