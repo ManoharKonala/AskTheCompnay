@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 
@@ -99,14 +100,20 @@ except Exception as e:
     lsh = None
 
 
+@lru_cache(maxsize=1)
+def get_embedding_model() -> BGEM3FlagModel:
+    """The process-wide BGE-M3 model (~2.3GB); every pipeline and the search service share it."""
+    logger.info("Initializing BGE-M3 model...")
+    # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
+    # use_fp16=False is safer for CPU inference
+    return BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
+
+
 class IngestionPipeline:
     def __init__(self):
         # Fail closed before loading heavy embedding weights if Presidio PII redaction is broken
         init_presidio()
-        logger.info("Initializing BGE-M3 model...")
-        # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
-        # use_fp16=False is safer for CPU inference
-        self.model = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
+        self.model = get_embedding_model()
 
         self.parsers = {
             "confluence": ConfluenceParser(),

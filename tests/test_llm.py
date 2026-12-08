@@ -41,13 +41,13 @@ def test_empty_context(mocker):
 
 
 def test_llm_service_raises_typed_error_on_outage(mocker, monkeypatch):
+    import httpx
     import pytest
-    import requests
 
     from config import Config
     from src.retrieval.llm import LLMServiceError
 
-    mocker.patch("requests.post", side_effect=requests.ConnectionError("connection refused"))
+    mocker.patch("httpx.Client.post", side_effect=httpx.ConnectError("connection refused"))
     service = LLMService()
 
     monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")

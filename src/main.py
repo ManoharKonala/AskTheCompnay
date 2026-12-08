@@ -33,7 +33,7 @@ from src.db import connection as db_connection
 from src.db.connection import get_db, init_dbs
 from src.db.models import DEFAULT_WORKSPACE_ID, AdminEvent, AuditLog, FailedIngestion, User, Workspace
 from src.ingestion.parsers import redact_pii, validate_allowed_groups
-from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS, IngestionPipeline
+from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
 from src.observability import flush_tracing
 from src.retrieval.llm import LLMService, LLMServiceError
 from src.retrieval.search import SearchService
@@ -228,11 +228,8 @@ def ensure_minio_bucket() -> None:
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="auth/token", auto_error=False)
 
-# Thread-safe singleton service initialization
-@lru_cache(maxsize=1)
-def get_pipeline():
-    return IngestionPipeline()
-
+# Thread-safe singleton service initialization. The search service owns the only pipeline
+# (and with it the shared BGE-M3 model) in the API process.
 @lru_cache(maxsize=1)
 def get_llm_service():
     return LLMService()
@@ -813,7 +810,7 @@ async def query_rag(
         retrieved_chunks = await run_in_threadpool(
             search.search, query_text, user_groups, 5, workspace_id=workspace_id
         )
-        answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
+        answer, citations = await llm.agenerate_answer(query_text, retrieved_chunks)
     except LLMServiceError as exc:
         logger.error(f"LLM backend unavailable during /query: {exc}")
         raise HTTPException(

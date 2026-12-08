@@ -169,6 +169,7 @@ httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.29.0
     # via
+    #   -r requirements.txt
     #   langfuse
     #   qdrant-client
     #   unstructured-client

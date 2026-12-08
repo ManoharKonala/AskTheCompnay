@@ -65,14 +65,14 @@ def test_llm_call_is_exported_as_a_generation_with_model_and_output(exported_spa
     client, exporter = exported_spans
     response = MagicMock()
     response.json.return_value = {"response": "20 days"}
-    mocker.patch("src.retrieval.llm.requests.post", return_value=response)
+    mocker.patch("src.retrieval.llm.httpx.Client.post", return_value=response)
     monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
 
     assert LLMService().generate_hyde("How much leave?") == "20 days"
     observability.flush_tracing()
 
     spans = {span.name: span for span in exporter.get_finished_spans()}
-    call = spans["call_ollama"]
+    call = spans["generate"]
     assert call.attributes["langfuse.observation.type"] == "generation"
     assert call.attributes["langfuse.observation.model.name"] == Config.MODEL_NAME
     assert "20 days" in call.attributes["langfuse.observation.output"]

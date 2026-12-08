@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests.conftest import BOOTSTRAP_ADMIN_PASSWORD
 
@@ -85,7 +85,7 @@ def test_query_endpoint(client):
     ]
 
     mock_llm = MagicMock()
-    mock_llm.generate_answer.return_value = ("Hello World", ["bar"])
+    mock_llm.agenerate_answer = AsyncMock(return_value=("Hello World", ["bar"]))
 
     app.dependency_overrides[get_search_service] = lambda: mock_search
     app.dependency_overrides[get_llm_service] = lambda: mock_llm
@@ -164,7 +164,7 @@ def test_query_does_not_cache_empty_or_refused(client):
     mock_search.search.return_value = []
 
     mock_llm = MagicMock()
-    mock_llm.generate_answer.return_value = ("I could not find any relevant information.", [])
+    mock_llm.agenerate_answer = AsyncMock(return_value=("I could not find any relevant information.", []))
 
     app.dependency_overrides[get_search_service] = lambda: mock_search
     app.dependency_overrides[get_llm_service] = lambda: mock_llm
@@ -482,7 +482,7 @@ def test_f014_frontend_has_no_hardcoded_demo_passwords_or_localstorage_token(pro
 
 
 def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeypatch):
-    import requests
+    import httpx
 
     from config import Config
     from src.main import app, get_llm_service, get_search_service
@@ -504,7 +504,10 @@ def test_f011_query_returns_503_and_does_not_cache_on_llm_outage(client, monkeyp
     ]
 
     monkeypatch.setattr(Config, "INFERENCE_BACKEND", "ollama")
-    monkeypatch.setattr("requests.post", lambda *a, **kw: (_ for _ in ()).throw(requests.ConnectionError("down")))
+    async def _down(*args, **kwargs):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr("httpx.AsyncClient.post", _down)
 
     real_llm = LLMService()
     app.dependency_overrides[get_search_service] = lambda: mock_search
@@ -545,7 +548,7 @@ def test_f019_query_audit_opens_dedicated_threadpool_session(client, monkeypatch
         }
     ]
     mock_llm = MagicMock()
-    mock_llm.generate_answer.return_value = ("Answer [Source: policy.md]", ["policy.md"])
+    mock_llm.agenerate_answer = AsyncMock(return_value=("Answer [Source: policy.md]", ["policy.md"]))
 
     opened_closed = []
     orig_session_local = db_conn.SessionLocal

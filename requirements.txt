@@ -29,6 +29,7 @@ python-dotenv==1.2.2
 PyJWT[crypto]>=2.8.0
 bcrypt==4.1.2
 requests>=2.31.0
+httpx>=0.28.1  # LLM calls (async on the /query path)
 celery==5.4.0
 minio==7.2.7
 presidio-analyzer>=2.2.0

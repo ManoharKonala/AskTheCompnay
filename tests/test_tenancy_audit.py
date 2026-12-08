@@ -1,7 +1,7 @@
 """F-028: workspace scoping, PII-redacted audit logs, admin event trail and audit retention."""
 import datetime
 import secrets
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -51,7 +51,9 @@ def query_mocks():
          "rerank_score": 2.0}
     ]
     llm = MagicMock()
-    llm.generate_answer.return_value = ("Call John Smith at john.smith@example.com [Source: p.md]", ["p.md"])
+    llm.agenerate_answer = AsyncMock(
+        return_value=("Call John Smith at john.smith@example.com [Source: p.md]", ["p.md"])
+    )
     app.dependency_overrides[get_search_service] = lambda: search
     app.dependency_overrides[get_llm_service] = lambda: llm
     yield search, llm
