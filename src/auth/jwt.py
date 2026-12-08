@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt  # PyJWT
 
 from config import Config
 
@@ -50,5 +50,5 @@ def decode_access_token(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, _get_jwt_secret(), algorithms=[ALGORITHM])
         return payload
-    except (JWTError, RuntimeError):
+    except (jwt.PyJWTError, RuntimeError):
         return {}

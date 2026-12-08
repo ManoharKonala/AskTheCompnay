@@ -110,7 +110,6 @@ cryptography==50.0.2
     # via
     #   presidio-anonymizer
     #   pyjwt
-    #   python-jose
 cymem==2.0.16
     # via
     #   preshed
@@ -126,8 +125,6 @@ dill==0.4.1
     # via
     #   datasets
     #   multiprocess
-ecdsa==0.19.2
-    # via python-jose
 emoji==2.16.0
     # via unstructured
 et-xmlfile==2.0.0
@@ -394,10 +391,6 @@ pyarrow==26.0.1
     # via
     #   datasets
     #   streamlit
-pyasn1==0.4.8
-    # via
-    #   python-jose
-    #   rsa
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
 pycryptodome==4.7.0
@@ -435,8 +428,6 @@ python-dotenv==1.2.2
     # via -r requirements.txt
 python-iso639==2026.11.7
     # via unstructured
-python-jose==3.4.0
-    # via -r requirements.txt
 python-magic==0.4.27
     # via unstructured
 python-multipart==0.0.34
@@ -504,8 +495,6 @@ rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
-rsa==4.9.1
-    # via python-jose
 safetensors==0.8.0
     # via
     #   accelerate
@@ -535,7 +524,6 @@ shellingham==1.5.4
     # via typer
 six==1.17.0
     # via
-    #   ecdsa
     #   html5lib
     #   langdetect
 slowapi==0.1.10
