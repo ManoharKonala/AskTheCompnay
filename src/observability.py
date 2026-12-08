@@ -39,7 +39,7 @@ def configure_tracing(span_exporter: object | None = None) -> Langfuse:
             span_exporter=span_exporter,
         )
     else:
-        _client = Langfuse(public_key="disabled", secret_key="disabled", tracing_enabled=False)
+        _client = Langfuse(tracing_enabled=False)
     return _client
 
 
