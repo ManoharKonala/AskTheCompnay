@@ -205,6 +205,22 @@ services:
         condition: service_started
     restart: always
 
+  # Runs scheduled tasks, currently the daily audit-log retention purge (AUDIT_RETENTION_DAYS).
+  celery-beat:
+    build: .
+    command: celery -A src.celery_app beat --loglevel=info --schedule /tmp/celerybeat-schedule
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_HOST=postgres
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: always
+
   frontend:
     build:
       context: ./frontend

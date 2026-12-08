@@ -10,10 +10,23 @@ from qdrant_client.http import models as rest
 
 from config import Config
 from src.db.connection import COLLECTION_NAME, qdrant_client, require_qdrant
+from src.db.models import DEFAULT_WORKSPACE_ID
 from src.ingestion.pipeline import IngestionPipeline
 from src.observability import langfuse_context, observe
 
 logger = logging.getLogger(__name__)
+
+def build_acl_filter(user_groups: list[str], workspace_id: int) -> rest.Filter:
+    """Qdrant filter: same workspace, groups intersecting the caller's (plus Public), active versions."""
+    allowed_list = sorted(set(user_groups) | {"Public"})
+    return rest.Filter(
+        must=[
+            rest.FieldCondition(key="workspace_id", match=rest.MatchValue(value=workspace_id)),
+            rest.FieldCondition(key="allowed_groups", match=rest.MatchAny(any=allowed_list)),
+            rest.FieldCondition(key="is_active", match=rest.MatchValue(value=True)),
+        ]
+    )
+
 
 class SearchService:
     def __init__(self, pipeline: IngestionPipeline | None = None, llm_service=None):
@@ -56,6 +69,7 @@ class SearchService:
                     {"name": "query_text", "type": "text"},
                     {"name": "response_text", "type": "text"},
                     {"name": "allowed_groups", "type": "tag"},
+                    {"name": "workspace_id", "type": "tag"},
                     {
                         "name": "query_vector",
                         "type": "vector",
@@ -75,7 +89,9 @@ class SearchService:
         except Exception as e:
             logger.error(f"Failed to connect to Redis/RedisVL: {e}")
 
-    def semantic_cache_lookup(self, query_text: str, user_groups: list[str]) -> str | None:
+    def semantic_cache_lookup(
+        self, query_text: str, user_groups: list[str], workspace_id: int = DEFAULT_WORKSPACE_ID
+    ) -> str | None:
         if not self.redisvl_index:
             return None
         try:
@@ -93,7 +109,7 @@ class SearchService:
             query = self.VectorQuery(
                 vector=dense_vector,
                 vector_field_name="query_vector",
-                return_fields=["response_text", "allowed_groups", "vector_distance"],
+                return_fields=["response_text", "allowed_groups", "workspace_id", "vector_distance"],
                 num_results=20,
                 dialect=2
             )
@@ -107,6 +123,9 @@ class SearchService:
             for candidate in results:
                 distance = float(candidate.get("vector_distance", 1.0))
                 if distance >= 0.15:
+                    continue
+                # Never serve an answer cached for another workspace (or for no workspace).
+                if str(candidate.get("workspace_id", "")) != str(workspace_id):
                     continue
 
                 allowed_groups_str = candidate.get("allowed_groups", "")
@@ -122,7 +141,13 @@ class SearchService:
             logger.error(f"Semantic Cache lookup failed: {e}")
         return None
 
-    def semantic_cache_set(self, query_text: str, response_text: str, allowed_groups: list[str]):
+    def semantic_cache_set(
+        self,
+        query_text: str,
+        response_text: str,
+        allowed_groups: list[str],
+        workspace_id: int = DEFAULT_WORKSPACE_ID,
+    ):
         if not self.redisvl_index or not self.redis_client:
             return
         if not response_text or not allowed_groups:
@@ -147,7 +172,8 @@ class SearchService:
             record = {
                 "query_text": query_text,
                 "response_text": response_text,
-                "allowed_groups": ",".join(cleaned_groups)
+                "allowed_groups": ",".join(cleaned_groups),
+                "workspace_id": str(workspace_id),
             }
             # RedisVL requires vector field to be raw bytes if not using loaded pandas df
             # but load() handles it.
@@ -163,9 +189,15 @@ class SearchService:
             logger.error(f"Failed to write to cache: {e}")
 
     @observe(as_type="span")
-    def search(self, query_text: str, user_groups: list[str], limit: int = 5) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query_text: str,
+        user_groups: list[str],
+        limit: int = 5,
+        workspace_id: int = DEFAULT_WORKSPACE_ID,
+    ) -> list[dict[str, Any]]:
         langfuse_context.update_current_observation(
-            input={"query": query_text, "user_groups": user_groups, "limit": limit}
+            input={"query": query_text, "user_groups": user_groups, "limit": limit, "workspace_id": workspace_id}
         )
         # HyDE: Generate hypothetical answer
         # Use injected LLMService; lazy-init as fallback
@@ -196,21 +228,8 @@ class SearchService:
             values=qdrant_sparse.values
         )
 
-        # 2. Build Access Control Filter (ACLs + active document version only)
-        # Match chunks whose allowed_groups intersect with user_groups OR have 'Public'
-        allowed_list = list(set(user_groups + ["Public"]))
-        acl_filter = rest.Filter(
-            must=[
-                rest.FieldCondition(
-                    key="allowed_groups",
-                    match=rest.MatchAny(any=allowed_list)
-                ),
-                rest.FieldCondition(
-                    key="is_active",
-                    match=rest.MatchValue(value=True)
-                ),
-            ]
-        )
+        # 2. Access control: caller's workspace, allowed groups, active document version only
+        acl_filter = build_acl_filter(user_groups, workspace_id)
 
         # 3. Perform Hybrid Search in Qdrant (Dense + Sparse with RRF)
         # We retrieve twice the limit to allow the reranker to work on a larger pool

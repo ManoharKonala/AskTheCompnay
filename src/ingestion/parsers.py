@@ -83,22 +83,26 @@ def init_presidio(
     return _analyzer, _anonymizer
 
 
+PII_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"]
+
+
+def redact_pii(text: str) -> str:
+    """Replaces PII with entity placeholders such as <EMAIL_ADDRESS>; fails closed without Presidio."""
+    if not text:
+        return text
+    analyzer, anonymizer = init_presidio()
+    results: list[Any] = analyzer.analyze(text=text, entities=PII_ENTITIES, language="en")
+    return anonymizer.anonymize(text=text, analyzer_results=results).text
+
+
 class BaseParser:
     def __init__(self):
         self.analyzer, self.anonymizer = init_presidio()
 
     def redact_pii(self, text: str) -> str:
-        if not text:
-            return text
         if self.analyzer is None or self.anonymizer is None:
             raise RuntimeError("Presidio PII redaction engine is not initialized.")
-        results: list[Any] = self.analyzer.analyze(
-            text=text,
-            entities=["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"],
-            language="en",
-        )
-        anonymized = self.anonymizer.anonymize(text=text, analyzer_results=results)
-        return anonymized.text
+        return redact_pii(text)
 
     def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         raise NotImplementedError

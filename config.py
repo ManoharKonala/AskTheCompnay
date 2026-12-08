@@ -20,6 +20,10 @@ class Config:
         (os.getenv("DEMO_MANAGER_USER", "manager"), os.getenv("DEMO_MANAGER_PASS", ""), ("Management", "Public")),
         (os.getenv("DEMO_ADMIN_USER", "admin"), os.getenv("DEMO_ADMIN_PASS", ""), ("admin", "Public")),
     )
+    # Workspace used when a token carries no "ws" claim (tokens issued before workspaces existed).
+    DEFAULT_WORKSPACE = os.getenv("DEFAULT_WORKSPACE", "default")
+    # Query audit logs older than this many days are deleted daily by Celery beat; 0 keeps them forever.
+    AUDIT_RETENTION_DAYS = max(0, int(os.getenv("AUDIT_RETENTION_DAYS", "90")))
     MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25")) * 1024 * 1024
     EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "16")))
     KNOWN_ACL_GROUPS = tuple(

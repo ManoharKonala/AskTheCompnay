@@ -51,6 +51,11 @@ def init_test_db(monkeypatch):
     monkeypatch.setattr(Config, "MINIO_SECRET_KEY", secrets.token_urlsafe(24))
 
     Base.metadata.create_all(bind=engine)
+    from src.db.models import DEFAULT_WORKSPACE_ID, Workspace
+
+    with TestingSessionLocal() as seed:
+        seed.add(Workspace(id=DEFAULT_WORKSPACE_ID, slug="default", name="Default workspace"))
+        seed.commit()
     yield
     Base.metadata.drop_all(bind=engine)
 
