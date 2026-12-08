@@ -185,12 +185,15 @@ Verified locally (Windows, Python 3.11 venv from `requirements.lock`):
 - `bandit -r src/ config.py`: 0 issues, no `# nosec`.
 - Frontend: `npm run lint`, `npx tsc --noEmit`, `npx next build --webpack`, `npm audit`: all clean, 0 vulnerabilities.
 
-UNVERIFIED (run these next; CI runs the first three on push):
-- `pytest tests/ -v`. Locally, importing `unstructured.partition.auto` (from `src/ingestion/parsers.py`)
-  hung on this machine, which stopped the suite before any test ran; it is most likely a blocked network
-  download at import time. The final tree has not been run through pytest. Run with
-  `APP_ENV=dev JWT_SECRET=<32+ chars> AUTH_MODE=local pytest tests/ -v`.
-- `pip-audit -r requirements.lock --no-deps --disable-pip`.
+Verified in CI on `remediation/audit-fixes` (commit `7d2fe2c`): the full `pytest` suite, ruff, mypy, bandit and the
+frontend job all pass. Locally, importing `unstructured` hangs on this Windows machine, so run pytest in CI or Linux.
+
+Still failing in CI: `pip-audit`, on 10 advisories in transformers 4.57.6 and sentence-transformers 3.4.1 only. Both are
+held below 5.x for FlagEmbedding; tracked as F-032 (needs an owner decision). Every other flagged package was upgraded
+(FastAPI 0.165 / Starlette 1.10, uvicorn, pillow 13, streamlit, soupsieve 4, python-dotenv), and python-jose was
+replaced by PyJWT. Container builds are skipped until pip-audit passes.
+
+UNVERIFIED (need services):
 - Live RAGAS run: `pip install -r requirements-eval.txt`, then `python tests/evaluation.py`
   (or `--no-ragas` for the retrieval and ACL checks only). Needs Qdrant with the seed corpus and Ollama/vLLM.
 - Docker smoke test: `docker compose up -d`, then `POST /ingest` as admin, query as Public, HR and admin
