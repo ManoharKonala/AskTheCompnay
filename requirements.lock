@@ -23,6 +23,7 @@ anyio==4.16.0
     #   fastapi
     #   httpx
     #   httpx2
+    #   langfuse
     #   starlette
     #   streamlit
 argon2-cffi==25.1.0
@@ -58,7 +59,6 @@ certifi==2026.11.20
     #   httpx
     #   minio
     #   requests
-    #   unstructured
     #   unstructured-client
 cffi==2.1.1
     # via
@@ -126,7 +126,7 @@ et-xmlfile==2.0.0
     # via openpyxl
 fastapi==0.165.2
     # via -r requirements.txt
-filelock==4.3.3
+filelock==3.32.7
     # via
     #   datasets
     #   huggingface-hub
@@ -142,8 +142,6 @@ fsspec==2026.6.0
     #   datasets
     #   huggingface-hub
     #   torch
-googleapis-common-protos==1.76.0
-    # via opentelemetry-exporter-otlp-proto-http
 greenlet==3.5.6 ; platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64'
     # via sqlalchemy
 grpcio==1.86.0
@@ -193,6 +191,7 @@ idna==3.21
     #   anyio
     #   httpx
     #   httpx2
+    #   langfuse
     #   requests
     #   tldextract
 installer==0.7.0
@@ -221,7 +220,7 @@ kombu==5.7.0
     # via celery
 langdetect==1.0.9
     # via unstructured
-langfuse==5.3.0
+langfuse==2.60.10
     # via -r requirements.txt
 limits==5.8.0
     # via slowapi
@@ -262,8 +261,6 @@ narwhals==2.30.0
     #   scikit-learn
 networkx==3.6.1
     # via torch
-nh3==0.3.8
-    # via unstructured
 numba==0.68.1
     # via unstructured
 numpy==2.4.6
@@ -294,33 +291,8 @@ olefile==0.47
 openpyxl==3.1.5
     # via -r requirements.txt
 opentelemetry-api==1.46.1
-    # via
-    #   fastapi
-    #   langfuse
-    #   opentelemetry-exporter-http-transport
-    #   opentelemetry-exporter-otlp-proto-http
-    #   opentelemetry-sdk
-    #   opentelemetry-semantic-conventions
-opentelemetry-exporter-http-transport==0.67b1
-    # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-common==0.67b1
-    # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-common==1.46.1
-    # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-http==1.46.1
-    # via langfuse
-opentelemetry-proto==1.46.1
-    # via
-    #   opentelemetry-exporter-otlp-proto-common
-    #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.46.1
-    # via
-    #   langfuse
-    #   opentelemetry-exporter-otlp-common
-    #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-semantic-conventions==0.67b1
-    # via opentelemetry-sdk
-packaging==26.4
+    # via fastapi
+packaging==24.2
     # via
     #   accelerate
     #   altair
@@ -370,8 +342,6 @@ prompt-toolkit==3.0.53
 protobuf==7.36.2
     # via
     #   flagembedding
-    #   googleapis-common-protos
-    #   opentelemetry-proto
     #   qdrant-client
     #   streamlit
 psutil==7.2.2
@@ -466,8 +436,7 @@ requests==2.34.2
     # via
     #   -r requirements.txt
     #   ir-datasets
-    #   opentelemetry-exporter-http-transport
-    #   opentelemetry-exporter-otlp-proto-http
+    #   langfuse
     #   requests-file
     #   requests-toolbelt
     #   smart-open
@@ -618,13 +587,9 @@ typing-extensions==4.16.0
     #   grpcio
     #   httpx2
     #   huggingface-hub
-    #   langfuse
     #   limits
     #   minio
     #   opentelemetry-api
-    #   opentelemetry-exporter-otlp-proto-http
-    #   opentelemetry-sdk
-    #   opentelemetry-semantic-conventions
     #   pydantic
     #   pydantic-core
     #   python-oxmsg
@@ -647,7 +612,7 @@ tzdata==2026.6
     #   kombu
     #   pandas
     #   python-dateutil
-unstructured==0.27.39
+unstructured==0.21.5
     # via -r requirements.txt
 unstructured-client==0.47.0
     # via unstructured
@@ -680,7 +645,7 @@ webencodings==0.6.1
     # via html5lib
 websockets==17.4
     # via streamlit
-wrapt==2.5.2
+wrapt==1.17.3
     # via
     #   deprecated
     #   langfuse

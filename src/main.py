@@ -34,6 +34,7 @@ from src.db.connection import get_db, init_dbs
 from src.db.models import AuditLog, FailedIngestion, User
 from src.ingestion.parsers import validate_allowed_groups
 from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS, IngestionPipeline
+from src.observability import flush_tracing
 from src.retrieval.llm import LLMService, LLMServiceError
 from src.retrieval.search import SearchService
 
@@ -124,6 +125,7 @@ async def lifespan(app: FastAPI):
     seed_dev_demo_users()
     logger.info("Application startup complete.")
     yield
+    flush_tracing()
     logger.info("Application shutdown.")
 
 # OAuth2 token type returned by /auth/token (RFC 6750); a scheme name, not a credential.

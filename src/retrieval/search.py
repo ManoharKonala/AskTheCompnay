@@ -8,21 +8,10 @@ except ImportError:
 import redis
 from qdrant_client.http import models as rest
 
-try:
-    from langfuse.decorators import langfuse_context, observe
-except ImportError:
-    def observe(*args, **kwargs):
-        def decorator(func):
-            return func
-        return decorator
-    class _DummyLangfuseContext:
-        def update_current_observation(self, *args, **kwargs):
-            pass
-    langfuse_context = _DummyLangfuseContext()
-
 from config import Config
 from src.db.connection import COLLECTION_NAME, qdrant_client, require_qdrant
 from src.ingestion.pipeline import IngestionPipeline
+from src.observability import langfuse_context, observe
 
 logger = logging.getLogger(__name__)
 

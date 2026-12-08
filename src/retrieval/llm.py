@@ -1,4 +1,3 @@
-import importlib
 import logging
 import re
 from typing import Any
@@ -6,6 +5,7 @@ from typing import Any
 import requests
 
 from config import Config
+from src.observability import langfuse_context, observe
 
 NO_RELEVANT_INFO_ANSWER = (
     "I could not find any relevant information in the company documents that you are authorized to see."
@@ -15,34 +15,6 @@ UNVERIFIED_CITATIONS_ANSWER = (
 )
 
 
-
-class _NoopLangfuse:
-    def __init__(self, *args, **kwargs):
-        pass
-
-
-def _noop_observe(*args, **kwargs):
-    def decorator(func):
-        return func
-
-    return decorator
-
-
-class _NoopLangfuseContext:
-    def update_current_observation(self, *args, **kwargs):
-        pass
-
-
-# Tracing is optional: without the Langfuse v2 decorator API the calls below become no-ops.
-try:
-    _langfuse_decorators = importlib.import_module("langfuse.decorators")
-    Langfuse = importlib.import_module("langfuse").Langfuse
-    observe = _langfuse_decorators.observe
-    langfuse_context = _langfuse_decorators.langfuse_context
-except ImportError:
-    Langfuse = _NoopLangfuse
-    observe = _noop_observe
-    langfuse_context = _NoopLangfuseContext()
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +27,6 @@ class LLMService:
     def __init__(self):
         self.ollama_url = f"{Config.OLLAMA_HOST}/api/generate"
         self.vllm_url = f"{Config.VLLM_API_URL.rstrip('/')}/chat/completions"
-        try:
-            self.langfuse = Langfuse()
-        except Exception as e:
-            logger.error(f"Failed to init Langfuse: {e}")
 
     @observe(as_type="generation")
     def call_vllm(self, prompt: str, system_prompt: str) -> str:

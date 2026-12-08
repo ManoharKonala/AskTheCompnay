@@ -49,6 +49,10 @@ class Config:
     MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
 
     OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+    # Langfuse tracing is on only when both keys are set (see src/observability.py).
+    LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "http://localhost:3002")
+    LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
+    LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "")
     MODEL_NAME = os.getenv("MODEL_NAME", "llama3.1:8b")
 
     # Inference Backend: "ollama" or "vllm"
