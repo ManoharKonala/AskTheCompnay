@@ -5,7 +5,7 @@ from typing import Any
 import requests
 
 from config import Config
-from src.observability import langfuse_context, observe
+from src.observability import observe, tracing_client
 
 NO_RELEVANT_INFO_ANSWER = (
     "I could not find any relevant information in the company documents that you are authorized to see."
@@ -44,7 +44,7 @@ class LLMService:
             "temperature": 0.0,
             "max_tokens": 1024
         }
-        langfuse_context.update_current_observation(
+        tracing_client().update_current_generation(
             model=Config.MODEL_NAME,
             input=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
         )
@@ -53,7 +53,7 @@ class LLMService:
             response.raise_for_status()
             data = response.json()
             result = data["choices"][0]["message"]["content"].strip()
-            langfuse_context.update_current_observation(output=result)
+            tracing_client().update_current_generation(output=result)
             return result
         except Exception as e:
             logger.error(f"vLLM API call failed: {e}")
@@ -72,7 +72,7 @@ class LLMService:
                 "temperature": 0.0  # Set temperature to 0 for factual consistency
             }
         }
-        langfuse_context.update_current_observation(
+        tracing_client().update_current_generation(
             model=Config.MODEL_NAME,
             input=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
         )
@@ -80,7 +80,7 @@ class LLMService:
             response = requests.post(self.ollama_url, json=payload, timeout=60)
             response.raise_for_status()
             result = response.json().get("response", "").strip()
-            langfuse_context.update_current_observation(output=result)
+            tracing_client().update_current_generation(output=result)
             return result
         except Exception as e:
             logger.error(f"Ollama API call failed: {e}")

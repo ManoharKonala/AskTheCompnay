@@ -1,38 +1,57 @@
 """LLM tracing through Langfuse.
 
-Uses the Langfuse Python SDK 2.x decorator API, which matches the Langfuse 2.x server in
-docker-compose.yml (the SDK 3.x line needs a Langfuse 3 server). Traces are sent only when
-LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY are both set; otherwise the decorated functions
-still run normally and nothing leaves the process.
+Uses the Langfuse Python SDK 5 (OpenTelemetry based), which needs a Langfuse server >= 4.59
+(docker-compose.yml runs v4). Traces are sent only when LANGFUSE_PUBLIC_KEY and
+LANGFUSE_SECRET_KEY are both set; otherwise the decorated functions still run normally and
+nothing leaves the process.
 """
-from langfuse.decorators import langfuse_context, observe
+from langfuse import Langfuse, observe
+from langfuse._client.resource_manager import LangfuseResourceManager
 
 from config import Config
 
-__all__ = ["configure_tracing", "flush_tracing", "langfuse_context", "observe", "tracing_enabled"]
+__all__ = ["configure_tracing", "flush_tracing", "observe", "tracing_client", "tracing_enabled"]
+
+_client: Langfuse | None = None
 
 
 def tracing_enabled() -> bool:
     return bool(Config.LANGFUSE_PUBLIC_KEY and Config.LANGFUSE_SECRET_KEY)
 
 
-def configure_tracing() -> None:
-    """Points the decorators at the configured Langfuse server, or disables them."""
+def configure_tracing(span_exporter: object | None = None) -> Langfuse:
+    """(Re)creates the process-wide Langfuse client that @observe reports to.
+
+    `span_exporter` is an OpenTelemetry SpanExporter to use instead of the Langfuse server
+    (tests pass an in-memory one).
+
+    Earlier clients are shut down first: with more than one registered client the SDK refuses
+    to trace calls that name no key, to avoid sending data to the wrong project.
+    """
+    global _client
+    LangfuseResourceManager.reset()
     if tracing_enabled():
-        langfuse_context.configure(
+        _client = Langfuse(
             public_key=Config.LANGFUSE_PUBLIC_KEY,
             secret_key=Config.LANGFUSE_SECRET_KEY,
-            host=Config.LANGFUSE_HOST,
-            enabled=True,
+            base_url=Config.LANGFUSE_HOST,
+            tracing_enabled=True,
+            span_exporter=span_exporter,
         )
     else:
-        langfuse_context.configure(enabled=False)
+        _client = Langfuse(public_key="disabled", secret_key="disabled", tracing_enabled=False)
+    return _client
+
+
+def tracing_client() -> Langfuse:
+    """The client used to annotate the current observation (model, input, output)."""
+    return _client if _client is not None else configure_tracing()
 
 
 def flush_tracing() -> None:
     """Sends buffered traces; call before a process exits."""
-    if tracing_enabled():
-        langfuse_context.flush()
+    if _client is not None and tracing_enabled():
+        _client.flush()
 
 
 configure_tracing()

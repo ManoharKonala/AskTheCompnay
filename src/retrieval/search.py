@@ -12,7 +12,7 @@ from config import Config
 from src.db.connection import COLLECTION_NAME, qdrant_client, require_qdrant
 from src.db.models import DEFAULT_WORKSPACE_ID
 from src.ingestion.pipeline import IngestionPipeline
-from src.observability import langfuse_context, observe
+from src.observability import observe, tracing_client
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +196,7 @@ class SearchService:
         limit: int = 5,
         workspace_id: int = DEFAULT_WORKSPACE_ID,
     ) -> list[dict[str, Any]]:
-        langfuse_context.update_current_observation(
+        tracing_client().update_current_span(
             input={"query": query_text, "user_groups": user_groups, "limit": limit, "workspace_id": workspace_id}
         )
         # HyDE: Generate hypothetical answer
