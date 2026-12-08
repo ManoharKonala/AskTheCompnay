@@ -188,12 +188,13 @@ Verified locally (Windows, Python 3.11 venv from `requirements.lock`):
 Verified in CI on `remediation/audit-fixes` (commit `7d2fe2c`): the full `pytest` suite, ruff, mypy, bandit and the
 frontend job all pass. Locally, importing `unstructured` hangs on this Windows machine, so run pytest in CI or Linux.
 
-Still failing in CI: `pip-audit`, on 10 advisories in transformers 4.57.6 and sentence-transformers 3.4.1 only. Both are
-held below 5.x for FlagEmbedding; tracked as F-032 (needs an owner decision). Every other flagged package was upgraded
-(FastAPI 0.165 / Starlette 1.10, uvicorn, pillow 13, streamlit, soupsieve 4, python-dotenv), and python-jose was
-replaced by PyJWT. Container builds are skipped until pip-audit passes.
+F-032 (`44de1c7`): transformers 5.27 and sentence-transformers 6.3 clear the last pip-audit advisories. Every other
+flagged package was upgraded earlier (FastAPI 0.165 / Starlette 1.10, uvicorn, pillow 13, streamlit, soupsieve 4,
+python-dotenv), and python-jose was replaced by PyJWT.
 
 UNVERIFIED (need services):
+- BGE-M3 and bge-reranker-v2-m3 with the real BAAI weights on transformers 5 (only small local XLM-R models were
+  checked): ingest the seed corpus and compare retrieval and rerank scores with a run on the previous lock.
 - Live RAGAS run: `pip install -r requirements-eval.txt`, then `python tests/evaluation.py`
   (or `--no-ragas` for the retrieval and ACL checks only). Needs Qdrant with the seed corpus and Ollama/vLLM.
 - Docker smoke test: `docker compose up -d`, then `POST /ingest` as admin, query as Public, HR and admin
