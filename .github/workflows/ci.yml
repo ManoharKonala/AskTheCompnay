@@ -24,13 +24,12 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.lock
 
-      # The lockfile has no CUDA packages, so install the CPU build of torch first;
-      # it satisfies the torch pin in requirements.lock.
+      # requirements.lock is a universal lock that pins the CPU build of torch (torch==X+cpu),
+      # which is served from the PyTorch CPU index.
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "torch==$(grep -E '^torch==' requirements.lock | cut -d= -f3)" --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.lock
+          pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt
 
       - name: Ruff (no ignored rules)
@@ -92,8 +91,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "torch==$(grep -E '^torch==' requirements.lock | cut -d= -f3)" --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.lock
+          pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt
           python -m spacy download en_core_web_sm
 
