@@ -1,5 +1,33 @@
 version: '3.8'
 
+# Shared settings for the Langfuse v4 web and worker containers (LLM tracing, optional).
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://langfuse:${LANGFUSE_POSTGRES_PASSWORD:?LANGFUSE_POSTGRES_PASSWORD must be set in .env}@langfuse-postgres:5432/langfuse
+  SALT: ${LANGFUSE_SALT:?LANGFUSE_SALT must be set in .env}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:?LANGFUSE_ENCRYPTION_KEY must be set in .env (openssl rand -hex 32)}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:?LANGFUSE_CLICKHOUSE_PASSWORD must be set in .env}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  # Redis database 2 keeps Langfuse's queues apart from Celery and the semantic cache (database 0).
+  REDIS_CONNECTION_STRING: redis://redis:6379/2
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_PUBLIC_ENDPOINT:-http://localhost:9000}
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
 services:
   qdrant:
     image: qdrant/qdrant:v1.15.4
@@ -47,7 +75,9 @@ services:
 
   minio:
     image: minio/minio:RELEASE.2025-02-18T16-25-55Z
-    command: server /data --console-address ":9001"
+    entrypoint: sh
+    # Creates the bucket Langfuse writes trace events and media to.
+    command: -c 'mkdir -p /data/langfuse && minio server /data --console-address ":9001"'
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
@@ -111,17 +141,68 @@ services:
   #             capabilities: [gpu]
   #   restart: unless-stopped
 
-  langfuse:
-    image: langfuse/langfuse:2.95.1
-    depends_on:
-      - postgres
+  # ==========================================
+  # LLM tracing: Langfuse v4 (web + worker, ClickHouse, own Postgres; Redis and MinIO shared)
+  # The API's Langfuse SDK 5 needs a server >= 4.59.
+  # ==========================================
+  langfuse-postgres:
+    # Its own database: Langfuse has tables (e.g. "users") that would clash with the app's.
+    image: postgres:15.10-alpine
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_POSTGRES_PASSWORD:?LANGFUSE_POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: langfuse
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: always
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:?LANGFUSE_CLICKHOUSE_PASSWORD must be set in .env}
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+    restart: always
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:4.95.0
+    depends_on: &langfuse-deps
+      langfuse-postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *langfuse-env
+    restart: always
+
+  langfuse-web:
+    image: langfuse/langfuse:4.95.0
+    depends_on: *langfuse-deps
     ports:
       - "3002:3000"
     environment:
-      - DATABASE_URL=postgresql://askthecompany:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/askthecompany
-      - NEXTAUTH_URL=${LANGFUSE_NEXTAUTH_URL:-http://localhost:3002}
-      - NEXTAUTH_SECRET=${LANGFUSE_NEXTAUTH_SECRET:?LANGFUSE_NEXTAUTH_SECRET must be set in .env}
-      - SALT=${LANGFUSE_SALT:?LANGFUSE_SALT must be set in .env}
+      <<: *langfuse-env
+      NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3002}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:?LANGFUSE_NEXTAUTH_SECRET must be set in .env}
     restart: always
 
   prometheus:
@@ -160,7 +241,8 @@ services:
       - OLLAMA_HOST=http://ollama:11434
       - AUTH_MODE=${AUTH_MODE:-local}
       - INFERENCE_BACKEND=${INFERENCE_BACKEND:-ollama}
-      - LANGFUSE_HOST=${LANGFUSE_HOST:-http://langfuse:3000}
+      # Not ${LANGFUSE_HOST}: that one is the host-side address (localhost:3002) for local runs.
+      - LANGFUSE_HOST=${LANGFUSE_INTERNAL_HOST:-http://langfuse-web:3000}
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
     depends_on:
@@ -203,6 +285,22 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_started
+    restart: always
+
+  # Runs scheduled tasks, currently the daily audit-log retention purge (AUDIT_RETENTION_DAYS).
+  celery-beat:
+    build: .
+    command: celery -A src.celery_app beat --loglevel=info --schedule /tmp/celerybeat-schedule
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_HOST=postgres
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     restart: always
 
   frontend:
@@ -250,3 +348,6 @@ volumes:
   redis_data:
   minio_data:
   ollama_data:
+  langfuse_postgres_data:
+  langfuse_clickhouse_data:
+  langfuse_clickhouse_logs:

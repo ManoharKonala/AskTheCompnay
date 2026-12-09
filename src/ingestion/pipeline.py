@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from config import Config
 from src.db.connection import COLLECTION_NAME, SessionLocal, init_dbs, qdrant_client, require_qdrant
-from src.db.models import Document, DocumentChunk
+from src.db.models import DEFAULT_WORKSPACE_ID, Document, DocumentChunk
 from src.ingestion.parsers import (
     ConfluenceParser,
     ExcelCSVParser,
@@ -57,8 +58,29 @@ def build_lsh_redis_config(redis_url: str) -> dict[str, Any]:
     return cfg
 
 
-def _is_same_document_lsh_key(key: Any, source_type: str, filename: str) -> bool:
+def lsh_key(workspace_id: int, source_type: str, filename: str, version: int, chunk_index: int) -> str:
+    """MinHash LSH key for one chunk; the workspace prefix keeps dedup inside a workspace."""
+    return f"ws{workspace_id}|{source_type}:{filename}:v{version}:{chunk_index}"
+
+
+def _split_lsh_key(key: Any) -> tuple[int | None, str]:
     key_str = key.decode("utf-8", errors="ignore") if isinstance(key, bytes) else str(key)
+    prefix, sep, rest = key_str.partition("|")
+    if sep and prefix.startswith("ws") and prefix[2:].isdigit():
+        return int(prefix[2:]), rest
+    return None, key_str
+
+
+def lsh_key_in_workspace(key: Any, workspace_id: int) -> bool:
+    """Keys written before workspaces existed have no prefix and belong to the default workspace."""
+    key_workspace, _ = _split_lsh_key(key)
+    if key_workspace is None:
+        return workspace_id == DEFAULT_WORKSPACE_ID
+    return key_workspace == workspace_id
+
+
+def _is_same_document_lsh_key(key: Any, source_type: str, filename: str) -> bool:
+    _, key_str = _split_lsh_key(key)
     return key_str.startswith(f"{source_type}:{filename}:") or key_str.startswith(f"{filename}_")
 
 
@@ -78,14 +100,20 @@ except Exception as e:
     lsh = None
 
 
+@lru_cache(maxsize=1)
+def get_embedding_model() -> BGEM3FlagModel:
+    """The process-wide BGE-M3 model (~2.3GB); every pipeline and the search service share it."""
+    logger.info("Initializing BGE-M3 model...")
+    # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
+    # use_fp16=False is safer for CPU inference
+    return BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
+
+
 class IngestionPipeline:
     def __init__(self):
         # Fail closed before loading heavy embedding weights if Presidio PII redaction is broken
         init_presidio()
-        logger.info("Initializing BGE-M3 model...")
-        # Load the BGE-M3 model on CPU by default (since we're on a CPU/Windows environment)
-        # use_fp16=False is safer for CPU inference
-        self.model = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
+        self.model = get_embedding_model()
 
         self.parsers = {
             "confluence": ConfluenceParser(),
@@ -123,6 +151,7 @@ class IngestionPipeline:
         filepath: str,
         source_type: str,
         allowed_groups: list[str] | None = None,
+        workspace_id: int = DEFAULT_WORKSPACE_ID,
     ):
         validated_groups = validate_allowed_groups(allowed_groups)
         is_temp = False
@@ -182,7 +211,10 @@ class IngestionPipeline:
                 if lsh:
                     result = lsh.query(m)
                     other_matches = [
-                        k for k in result if not _is_same_document_lsh_key(k, source_type, filename)
+                        k
+                        for k in result
+                        if lsh_key_in_workspace(k, workspace_id)
+                        and not _is_same_document_lsh_key(k, source_type, filename)
                     ]
                     if other_matches:
                         is_duplicate = True
@@ -218,10 +250,12 @@ class IngestionPipeline:
 
             # 1. Stage Document & Chunks in a single transaction until Qdrant succeeds
             latest_doc = db.query(Document).filter(
+                Document.workspace_id == workspace_id,
                 Document.filename == filename,
                 Document.source_type == source_type,
             ).order_by(Document.version.desc()).first()
             prior_active_docs = db.query(Document).filter(
+                Document.workspace_id == workspace_id,
                 Document.filename == filename,
                 Document.source_type == source_type,
                 Document.is_active == 1,
@@ -232,6 +266,7 @@ class IngestionPipeline:
                 for old_doc in prior_active_docs
                 for old_chunk in getattr(old_doc, "chunks", [])
                 for old_key in (
+                    lsh_key(workspace_id, source_type, filename, old_doc.version, old_chunk.chunk_index),
                     f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
                     f"{filename}_{old_chunk.chunk_index}",
                 )
@@ -242,6 +277,7 @@ class IngestionPipeline:
             doc = Document(
                 filename=filename,
                 source_type=source_type,
+                workspace_id=workspace_id,
                 filepath=filepath, # Keep the original reference path
                 version=new_version,
                 is_active=1
@@ -275,6 +311,7 @@ class IngestionPipeline:
                             payload={
                                 "chunk_id": db_chunk.id,
                                 "document_id": doc.id,
+                                "workspace_id": workspace_id,
                                 "filename": filename,
                                 "source_type": source_type,
                                 "is_active": True,
@@ -348,12 +385,12 @@ class IngestionPipeline:
                     except Exception as lsh_err:
                         logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
                 for chunk, m in pending_lsh:
-                    lsh_key = f"{source_type}:{filename}:v{new_version}:{chunk['chunk_index']}"
+                    new_key = lsh_key(workspace_id, source_type, filename, new_version, chunk["chunk_index"])
                     try:
-                        if lsh_key not in lsh:
-                            lsh.insert(lsh_key, m)
+                        if new_key not in lsh:
+                            lsh.insert(new_key, m)
                     except Exception as lsh_err:
-                        logger.warning(f"Could not insert LSH key {lsh_key}: {lsh_err}")
+                        logger.warning(f"Could not insert LSH key {new_key}: {lsh_err}")
         finally:
             if is_temp and os.path.exists(actual_filepath):
                 try:

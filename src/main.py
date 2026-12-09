@@ -1,3 +1,4 @@
+import datetime
 import logging
 import os
 import re
@@ -31,9 +32,10 @@ from src.auth.oidc import verify_oidc_token
 from src.celery_app import ingest_file_task
 from src.db import connection as db_connection
 from src.db.connection import get_db, init_dbs
-from src.db.models import AuditLog, FailedIngestion, User
-from src.ingestion.parsers import validate_allowed_groups
-from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS, IngestionPipeline
+from src.db.models import DEFAULT_WORKSPACE_ID, AdminEvent, AuditLog, FailedIngestion, User, Workspace
+from src.ingestion.parsers import redact_pii, validate_allowed_groups
+from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
+from src.observability import flush_tracing
 from src.retrieval.llm import LLMService, LLMServiceError
 from src.retrieval.search import SearchService
 
@@ -124,6 +126,7 @@ async def lifespan(app: FastAPI):
     seed_dev_demo_users()
     logger.info("Application startup complete.")
     yield
+    flush_tracing()
     logger.info("Application shutdown.")
 
 # OAuth2 token type returned by /auth/token (RFC 6750); a scheme name, not a credential.
@@ -226,11 +229,8 @@ def ensure_minio_bucket() -> None:
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="auth/token", auto_error=False)
 
-# Thread-safe singleton service initialization
-@lru_cache(maxsize=1)
-def get_pipeline():
-    return IngestionPipeline()
-
+# Thread-safe singleton service initialization. The search service owns the only pipeline
+# (and with it the shared BGE-M3 model) in the API process.
 @lru_cache(maxsize=1)
 def get_llm_service():
     return LLMService()
@@ -287,6 +287,53 @@ def _require_ingestor(user_payload: dict[str, Any]) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin or ingestor privileges required",
         )
+
+
+def _resolve_workspace(db: Session, user_payload: dict[str, Any]) -> Workspace:
+    """The caller's workspace, from the token's "ws" claim (tokens without one: DEFAULT_WORKSPACE)."""
+    slug = user_payload.get("ws") or Config.DEFAULT_WORKSPACE
+    workspace = db.query(Workspace).filter(Workspace.slug == slug).first()
+    if workspace is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unknown workspace")
+    return workspace
+
+
+def _workspace_id_for(user_payload: dict[str, Any]) -> int:
+    """Resolves the caller's workspace id with its own session (for endpoints without a db dependency)."""
+    db = db_connection.SessionLocal()
+    try:
+        return _resolve_workspace(db, user_payload).id
+    finally:
+        db.close()
+
+
+def _record_admin_event(
+    db: Session,
+    workspace_id: int,
+    user_payload: dict[str, Any],
+    action: str,
+    target: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    db.add(
+        AdminEvent(
+            workspace_id=workspace_id,
+            actor=str(user_payload.get("sub", "unknown")),
+            action=action,
+            target=target,
+            details=details,
+        )
+    )
+    db.commit()
+
+
+def _redact_for_audit(text: str) -> str:
+    """PII-redacts text before it is stored in an audit log; never stores the raw text on failure."""
+    try:
+        return redact_pii(text)
+    except Exception as exc:
+        logger.error(f"PII redaction failed for an audit log entry: {exc}")
+        return "<REDACTION_FAILED>"
 
 
 def _sanitize_filename(raw_name: str | None) -> str:
@@ -386,14 +433,18 @@ def register(
             detail="Username already registered"
         )
 
+    workspace_id = _resolve_workspace(db, current_user).id if current_user else DEFAULT_WORKSPACE_ID
     hashed_password = get_password_hash(user_data.password)
     user = User(
         username=user_data.username,
         hashed_password=hashed_password,
-        groups=["Public"]
+        groups=["Public"],
+        workspace_id=workspace_id,
     )
     db.add(user)
     db.commit()
+    if current_user:
+        _record_admin_event(db, workspace_id, current_user, "user.register", target=user_data.username)
     return {"message": "User registered successfully"}
 
 @app.post("/auth/token", tags=["Authentication"])
@@ -417,8 +468,11 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    workspace = db.query(Workspace).filter(Workspace.id == user.workspace_id).first()
+    if workspace is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User has no workspace")
     access_token = create_access_token(
-        data={"sub": user.username, "groups": user.groups}
+        data={"sub": user.username, "groups": user.groups, "ws": workspace.slug}
     )
     response.set_cookie(
         key=Config.AUTH_COOKIE_NAME,
@@ -430,6 +484,42 @@ def login(
         max_age=60 * 60 * 24,
     )
     return {"access_token": access_token, "token_type": BEARER_SCHEME, "groups": user.groups}
+
+
+@app.post("/auth/oidc/session", tags=["Authentication"])
+@limiter.limit("10/minute")
+def create_oidc_session(
+    request: Request,
+    response: Response,
+    token: str | None = Depends(oauth2_scheme_optional),
+):
+    """Turns an IdP access token (from the frontend's Authorization Code + PKCE flow) into the
+    same HttpOnly session cookie local logins get. The token is verified first; the cookie
+    expires with it."""
+    if Config.AUTH_MODE != "oidc":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="SSO sessions are only available when AUTH_MODE=oidc.",
+        )
+    payload = verify_oidc_token(token or "")
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate the identity provider token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    expires_at = int(payload["raw_payload"]["exp"])
+    max_age = max(0, expires_at - int(datetime.datetime.now(datetime.UTC).timestamp()))
+    response.set_cookie(
+        key=Config.AUTH_COOKIE_NAME,
+        value=token or "",
+        httponly=True,
+        secure=Config.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+    return {"username": payload["sub"], "groups": payload["groups"]}
 
 
 @app.post("/auth/logout", tags=["Authentication"])
@@ -451,6 +541,7 @@ def get_current_session(user_payload: dict[str, Any] = Depends(get_current_user_
     return {
         "username": user_payload.get("sub"),
         "groups": user_payload.get("groups", ["Public"]),
+        "workspace": user_payload.get("ws") or Config.DEFAULT_WORKSPACE,
     }
 
 @app.put("/admin/users/{username}/groups", status_code=status.HTTP_200_OK, tags=["Administration"])
@@ -465,11 +556,17 @@ def update_user_groups(
         validated_groups = validate_allowed_groups(group_data.groups)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
-    user = db.query(User).filter(User.username == username).first()
+    workspace = _resolve_workspace(db, current_user)
+    user = db.query(User).filter(User.username == username, User.workspace_id == workspace.id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    previous_groups = list(user.groups or [])
     user.groups = validated_groups
     db.commit()
+    _record_admin_event(
+        db, workspace.id, current_user, "user.groups_update", target=username,
+        details={"from": previous_groups, "to": validated_groups},
+    )
     return {"message": f"Updated groups for {username}", "groups": user.groups}
 
 # ==========================================
@@ -545,8 +642,12 @@ def health_readiness(db: Session = Depends(get_db)):
 # Ingestion Endpoints (Async & Non-blocking)
 # ==========================================
 @app.post("/ingest", status_code=status.HTTP_200_OK, tags=["Ingestion"])
-async def trigger_ingestion(user_payload: dict[str, Any] = Depends(get_current_user_payload)):
+async def trigger_ingestion(
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
+    db: Session = Depends(get_db),
+):
     _require_ingestor(user_payload)
+    workspace = _resolve_workspace(db, user_payload)
     try:
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
         seed_dir = os.path.join(project_root, 'data', 'seed')
@@ -579,8 +680,15 @@ async def trigger_ingestion(user_payload: dict[str, Any] = Depends(get_current_u
                             logger.warning(f"Failed to upload {file} to MinIO: {e}")
 
                     seed_groups = SEED_FILE_ACLS.get(file, SEED_SOURCE_DEFAULT_ACLS[source_type])
-                    task = ingest_file_task.delay(filepath, source_type, seed_groups)
+                    task = ingest_file_task.delay(
+                        filepath, source_type, seed_groups, workspace_id=workspace.id
+                    )
                     task_ids.append(task.id)
+
+        _record_admin_event(
+            db, workspace.id, user_payload, "ingest.seed", target="data/seed",
+            details={"tasks": len(task_ids)},
+        )
 
         message = f"Dispatched {len(task_ids)} ingestion tasks to Celery."
         return {"status": "success", "message": message, "tasks": task_ids}
@@ -595,9 +703,11 @@ async def upload_and_ingest(
     request: Request,
     file: UploadFile = File(...),
     allowed_groups: str | None = Form(None),
-    user_payload: dict[str, Any] = Depends(get_current_user_payload)
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
+    db: Session = Depends(get_db),
 ):
     _require_ingestor(user_payload)
+    workspace = _resolve_workspace(db, user_payload)
     temp_filepath = None
     try:
         form_data = await request.form()
@@ -653,7 +763,17 @@ async def upload_and_ingest(
 
         # Dispatch Celery task with MinIO object URI and explicit ACLs
         task = ingest_file_task.delay(
-            f"minio://documents/{object_name}", source_type, validated_groups
+            f"minio://documents/{object_name}", source_type, validated_groups, workspace_id=workspace.id
+        )
+        _record_admin_event(
+            db, workspace.id, user_payload, "document.upload", target=safe_filename,
+            details={
+                "allowed_groups": validated_groups,
+                "size_bytes": total_bytes,
+                "source_type": source_type,
+                "object": object_name,
+                "task_id": str(task.id),
+            },
         )
 
         return {
@@ -688,9 +808,12 @@ async def query_rag(
     username = user_payload.get("sub", "unknown_user")
     user_groups = user_payload.get("groups", ["Public"])
     query_text = query_req.query
+    workspace_id = await run_in_threadpool(_workspace_id_for, user_payload)
 
-    # 1. Semantic Cache Lookup (RedisVL)
-    cached_answer = await run_in_threadpool(search.semantic_cache_lookup, query_text, user_groups)
+    # 1. Semantic Cache Lookup (RedisVL), never across workspaces
+    cached_answer = await run_in_threadpool(
+        search.semantic_cache_lookup, query_text, user_groups, workspace_id=workspace_id
+    )
     if cached_answer:
         def _record_cache_audit():
             thread_db = db_connection.SessionLocal()
@@ -699,8 +822,9 @@ async def query_rag(
                 user_id = user_obj.id if user_obj else None
                 audit_log = AuditLog(
                     user_id=user_id,
-                    query=query_text,
-                    response=cached_answer,
+                    workspace_id=workspace_id,
+                    query=_redact_for_audit(query_text),
+                    response=_redact_for_audit(cached_answer),
                     retrieved_chunks={"source": "semantic_cache"}
                 )
                 thread_db.add(audit_log)
@@ -720,8 +844,10 @@ async def query_rag(
     # 2. Hybrid Search with Vector ACL Filtering (Dense + Sparse + BGE-Reranker)
     # 3. LLM Synthesis with Citation Validation & Confidence Gate
     try:
-        retrieved_chunks = await run_in_threadpool(search.search, query_text, user_groups, 5)
-        answer, citations = await run_in_threadpool(llm.generate_answer, query_text, retrieved_chunks)
+        retrieved_chunks = await run_in_threadpool(
+            search.search, query_text, user_groups, 5, workspace_id=workspace_id
+        )
+        answer, citations = await llm.agenerate_answer(query_text, retrieved_chunks)
     except LLMServiceError as exc:
         logger.error(f"LLM backend unavailable during /query: {exc}")
         raise HTTPException(
@@ -732,7 +858,9 @@ async def query_rag(
     # 4. Cache Response in Redis only when retrieval succeeded and answer was not refused
     if retrieved_chunks and citations and retrieved_chunks[0].get("rerank_score", 0.0) >= -3.0:
         effective_groups = sorted(set(user_groups) | {"Public"})
-        await run_in_threadpool(search.semantic_cache_set, query_text, answer, effective_groups)
+        await run_in_threadpool(
+            search.semantic_cache_set, query_text, answer, effective_groups, workspace_id=workspace_id
+        )
 
     # 5. Persist Audit Log in Postgres (dedicated thread-local Session per worker)
     def _record_query_audit():
@@ -753,8 +881,9 @@ async def query_rag(
 
             audit_log = AuditLog(
                 user_id=user_id,
-                query=query_text,
-                response=answer,
+                workspace_id=workspace_id,
+                query=_redact_for_audit(query_text),
+                response=_redact_for_audit(answer),
                 retrieved_chunks=retrieved_metadata
             )
             thread_db.add(audit_log)
@@ -782,9 +911,11 @@ def get_audit_logs(
     db: Session = Depends(get_db)
 ):
     _require_admin(user_payload)
+    workspace = _resolve_workspace(db, user_payload)
 
-    logs = db.query(AuditLog).order_by(AuditLog.timestamp.desc()).offset(skip).limit(limit).all()
-    total = db.query(AuditLog).count()
+    scoped = db.query(AuditLog).filter(AuditLog.workspace_id == workspace.id)
+    logs = scoped.order_by(AuditLog.timestamp.desc()).offset(skip).limit(limit).all()
+    total = scoped.count()
     return {
         "total": total,
         "skip": skip,
@@ -802,6 +933,38 @@ def get_audit_logs(
         ]
     }
 
+@app.get("/admin/events", status_code=status.HTTP_200_OK, tags=["Administration"])
+def get_admin_events(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+    action: str | None = Query(None, description="Filter by action, e.g. document.upload"),
+    user_payload: dict[str, Any] = Depends(get_current_user_payload),
+    db: Session = Depends(get_db),
+):
+    """Uploads, seed ingestion, DLQ retries, registrations and group changes in the caller's workspace."""
+    _require_admin(user_payload)
+    workspace = _resolve_workspace(db, user_payload)
+    scoped = db.query(AdminEvent).filter(AdminEvent.workspace_id == workspace.id)
+    if action:
+        scoped = scoped.filter(AdminEvent.action == action)
+    events = scoped.order_by(AdminEvent.timestamp.desc(), AdminEvent.id.desc()).offset(skip).limit(limit).all()
+    return {
+        "total": scoped.count(),
+        "skip": skip,
+        "limit": limit,
+        "events": [
+            {
+                "id": e.id,
+                "actor": e.actor,
+                "action": e.action,
+                "target": e.target,
+                "details": e.details,
+                "timestamp": e.timestamp.isoformat() if e.timestamp else "",
+            }
+            for e in events
+        ],
+    }
+
 @app.get("/admin/dlq", status_code=status.HTTP_200_OK, tags=["Administration"])
 def get_dlq_records(
     status_filter: str | None = Query(None, description="Filter by status (FAILED, RETRIED, RESOLVED)"),
@@ -812,7 +975,8 @@ def get_dlq_records(
 ):
     _require_admin(user_payload)
 
-    query = db.query(FailedIngestion)
+    workspace = _resolve_workspace(db, user_payload)
+    query = db.query(FailedIngestion).filter(FailedIngestion.workspace_id == workspace.id)
     if status_filter:
         query = query.filter(FailedIngestion.status == status_filter.upper())
 
@@ -845,7 +1009,10 @@ def retry_dlq_record(
 ):
     _require_admin(user_payload)
 
-    record = db.query(FailedIngestion).filter(FailedIngestion.id == dlq_id).first()
+    workspace = _resolve_workspace(db, user_payload)
+    record = db.query(FailedIngestion).filter(
+        FailedIngestion.id == dlq_id, FailedIngestion.workspace_id == workspace.id
+    ).first()
     if not record:
         raise HTTPException(status_code=404, detail="DLQ record not found")
 
@@ -858,9 +1025,15 @@ def retry_dlq_record(
         ) from e
 
     # Re-dispatch Celery task
-    task = ingest_file_task.delay(record.filepath, record.source_type, validated_groups)
+    task = ingest_file_task.delay(
+        record.filepath, record.source_type, validated_groups, workspace_id=workspace.id
+    )
     record.status = "RETRIED"
     db.commit()
+    _record_admin_event(
+        db, workspace.id, user_payload, "dlq.retry", target=record.filepath,
+        details={"dlq_id": dlq_id, "task_id": str(task.id)},
+    )
 
     return {
         "status": "success",

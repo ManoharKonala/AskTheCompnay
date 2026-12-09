@@ -17,12 +17,30 @@ class Base(DeclarativeBase):
     pass
 
 
+# Migration 0002 creates this workspace and moves every pre-existing row into it.
+DEFAULT_WORKSPACE_ID = 1
+
+
+class Workspace(Base):
+    """A tenant: users, documents, query logs and admin events are all scoped to one workspace."""
+
+    __tablename__ = "workspaces"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
+
+
 class User(Base):
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     username: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String, nullable=False)
+    workspace_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
+    )
     groups: Mapped[Any] = mapped_column(JSON, nullable=False, default=list)  # e.g. ["HR", "Management", "Engineering"]
     created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
 
@@ -34,6 +52,9 @@ class Document(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     filename: Mapped[str] = mapped_column(String, nullable=False)
     source_type: Mapped[str] = mapped_column(String, nullable=False)  # "confluence", "slack", "excel", "pdf"
+    workspace_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
+    )
     filepath: Mapped[str] = mapped_column(String, nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     is_active: Mapped[int] = mapped_column(Integer, default=1, nullable=False) # 1 for active, 0 for archived/deleted
@@ -58,6 +79,9 @@ class AuditLog(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    workspace_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
+    )
     query: Mapped[str] = mapped_column(Text, nullable=False)
     response: Mapped[str] = mapped_column(Text, nullable=False)
     retrieved_chunks: Mapped[Any] = mapped_column(JSON, nullable=True)  # List of chunk IDs and document names
@@ -71,8 +95,30 @@ class FailedIngestion(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     filepath: Mapped[str] = mapped_column(String, nullable=False)
     source_type: Mapped[str] = mapped_column(String, nullable=False)
+    workspace_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
+    )
     allowed_groups: Mapped[Any] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str] = mapped_column(Text, nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String, default="FAILED", nullable=False)  # "FAILED", "RETRIED", "RESOLVED"
     created_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow)
+
+
+class AdminEvent(Base):
+    """Who did what to the corpus or to accounts: uploads, seed ingestion, DLQ retries, group changes.
+
+    Kept separately from query audit logs and not purged by the query-log retention job.
+    """
+
+    __tablename__ = "admin_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
+    )
+    actor: Mapped[str] = mapped_column(String, nullable=False)
+    action: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    target: Mapped[str | None] = mapped_column(String, nullable=True)
+    details: Mapped[Any] = mapped_column(JSON, nullable=True)
+    timestamp: Mapped[datetime.datetime | None] = mapped_column(DateTime, default=_utcnow, index=True)

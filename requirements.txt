@@ -21,7 +21,7 @@ redis==5.0.1
 # Document Parsing
 pandas>=2.0.0
 openpyxl>=3.1.0
-unstructured>=0.13.0
+unstructured>=0.24.1
 spacy>=3.7.0
 
 # Security, Utilities & Enterprise Features
@@ -29,13 +29,14 @@ python-dotenv==1.2.2
 PyJWT[crypto]>=2.8.0
 bcrypt==4.1.2
 requests>=2.31.0
+httpx>=0.28.1  # LLM calls (async on the /query path)
 celery==5.4.0
 minio==7.2.7
 presidio-analyzer>=2.2.0
 presidio-anonymizer>=2.2.0
 datasketch>=1.6.0
 redisvl>=0.1.0
-langfuse>=2.0.0
+langfuse>=5.3.0,<6.0.0  # SDK 5 needs a Langfuse server >= 4.59 (docker-compose.yml runs v4)
 prometheus-fastapi-instrumentator>=6.0.0
 slowapi>=0.1.9
 structlog>=24.1.0

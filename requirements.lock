@@ -169,6 +169,7 @@ httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.29.0
     # via
+    #   -r requirements.txt
     #   langfuse
     #   qdrant-client
     #   unstructured-client
@@ -320,7 +321,7 @@ opentelemetry-sdk==1.46.1
     #   opentelemetry-exporter-otlp-proto-http
 opentelemetry-semantic-conventions==0.67b1
     # via opentelemetry-sdk
-packaging==26.4
+packaging==24.2
     # via
     #   accelerate
     #   altair

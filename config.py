@@ -20,6 +20,10 @@ class Config:
         (os.getenv("DEMO_MANAGER_USER", "manager"), os.getenv("DEMO_MANAGER_PASS", ""), ("Management", "Public")),
         (os.getenv("DEMO_ADMIN_USER", "admin"), os.getenv("DEMO_ADMIN_PASS", ""), ("admin", "Public")),
     )
+    # Workspace used when a token carries no "ws" claim (tokens issued before workspaces existed).
+    DEFAULT_WORKSPACE = os.getenv("DEFAULT_WORKSPACE", "default")
+    # Query audit logs older than this many days are deleted daily by Celery beat; 0 keeps them forever.
+    AUDIT_RETENTION_DAYS = max(0, int(os.getenv("AUDIT_RETENTION_DAYS", "90")))
     MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25")) * 1024 * 1024
     EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "16")))
     KNOWN_ACL_GROUPS = tuple(
@@ -49,6 +53,10 @@ class Config:
     MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
 
     OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+    # Langfuse tracing is on only when both keys are set (see src/observability.py).
+    LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "http://localhost:3002")
+    LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
+    LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "")
     MODEL_NAME = os.getenv("MODEL_NAME", "llama3.1:8b")
 
     # Inference Backend: "ollama" or "vllm"
@@ -66,6 +74,20 @@ class Config:
     OIDC_ISSUER_URL = os.getenv("OIDC_ISSUER_URL", "http://localhost:8080/realms/askthecompany")
     OIDC_CLIENT_ID = os.getenv("OIDC_CLIENT_ID", "askthecompany-app")
     OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", None)
+    # Token claims that carry group names (dotted paths, e.g. "realm_access.roles"); nothing else is read.
+    OIDC_GROUP_CLAIMS = tuple(
+        c.strip() for c in (os.getenv("OIDC_GROUP_CLAIMS") or "groups").split(",") if c.strip()
+    )
+    # Groups an IdP may grant; anything else in the token is dropped. Defaults to the ACL groups + ingestor.
+    OIDC_ALLOWED_GROUPS = tuple(
+        g.strip()
+        for g in (os.getenv("OIDC_ALLOWED_GROUPS") or ",".join((*KNOWN_ACL_GROUPS, "ingestor"))).split(",")
+        if g.strip()
+    )
+    # When set, only users with a verified email in these domains may sign in at all.
+    OIDC_ALLOWED_EMAIL_DOMAINS = tuple(
+        d.strip().lower() for d in os.getenv("OIDC_ALLOWED_EMAIL_DOMAINS", "").split(",") if d.strip()
+    )
 
     # CORS Origins for Next.js and Streamlit
     CORS_ORIGINS = [

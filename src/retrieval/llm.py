@@ -1,11 +1,11 @@
-import importlib
 import logging
 import re
 from typing import Any
 
-import requests
+import httpx
 
 from config import Config
+from src.observability import observe, tracing_client
 
 NO_RELEVANT_INFO_ANSWER = (
     "I could not find any relevant information in the company documents that you are authorized to see."
@@ -13,36 +13,11 @@ NO_RELEVANT_INFO_ANSWER = (
 UNVERIFIED_CITATIONS_ANSWER = (
     "I could not verify supporting citations in the authorized company documents to answer this question."
 )
+LOW_CONFIDENCE_ANSWER = "I don't have enough confident context to answer this question accurately."
+LLM_TIMEOUT_SECONDS = 60.0
+# Errors that mean the backend could not produce an answer (outage, HTTP error, malformed reply).
+_BACKEND_ERRORS = (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError)
 
-
-
-class _NoopLangfuse:
-    def __init__(self, *args, **kwargs):
-        pass
-
-
-def _noop_observe(*args, **kwargs):
-    def decorator(func):
-        return func
-
-    return decorator
-
-
-class _NoopLangfuseContext:
-    def update_current_observation(self, *args, **kwargs):
-        pass
-
-
-# Tracing is optional: without the Langfuse v2 decorator API the calls below become no-ops.
-try:
-    _langfuse_decorators = importlib.import_module("langfuse.decorators")
-    Langfuse = importlib.import_module("langfuse").Langfuse
-    observe = _langfuse_decorators.observe
-    langfuse_context = _langfuse_decorators.langfuse_context
-except ImportError:
-    Langfuse = _NoopLangfuse
-    observe = _noop_observe
-    langfuse_context = _NoopLangfuseContext()
 
 logger = logging.getLogger(__name__)
 
@@ -52,50 +27,35 @@ class LLMServiceError(RuntimeError):
 
 
 class LLMService:
+    """Talks to Ollama or vLLM over HTTP.
+
+    `generate`/`generate_answer` are blocking (used inside the search threadpool for HyDE and by
+    the evaluation script); `agenerate`/`agenerate_answer` are async and used by the /query
+    endpoint, so a slow generation never holds a threadpool worker.
+    """
+
     def __init__(self):
         self.ollama_url = f"{Config.OLLAMA_HOST}/api/generate"
         self.vllm_url = f"{Config.VLLM_API_URL.rstrip('/')}/chat/completions"
-        try:
-            self.langfuse = Langfuse()
-        except Exception as e:
-            logger.error(f"Failed to init Langfuse: {e}")
+        # Pooled and thread-safe; reused across the blocking calls.
+        self._client = httpx.Client(timeout=LLM_TIMEOUT_SECONDS)
 
-    @observe(as_type="generation")
-    def call_vllm(self, prompt: str, system_prompt: str) -> str:
-        """Calls vLLM server via its OpenAI-compatible /v1/chat/completions endpoint."""
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {Config.VLLM_API_KEY}"
-        }
-        payload: dict[str, Any] = {
-            "model": Config.MODEL_NAME,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.0,
-            "max_tokens": 1024
-        }
-        langfuse_context.update_current_observation(
-            model=Config.MODEL_NAME,
-            input=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
-        )
-        try:
-            response = requests.post(self.vllm_url, json=payload, headers=headers, timeout=60)
-            response.raise_for_status()
-            data = response.json()
-            result = data["choices"][0]["message"]["content"].strip()
-            langfuse_context.update_current_observation(output=result)
-            return result
-        except Exception as e:
-            logger.error(f"vLLM API call failed: {e}")
-            raise LLMServiceError(
-                f"Unable to reach vLLM service at {Config.VLLM_API_URL}: {e}"
-            ) from e
+    # ---- request building and parsing, shared by the blocking and async paths ----
 
-    @observe(as_type="generation")
-    def call_ollama(self, prompt: str, system_prompt: str) -> str:
-        payload: dict[str, Any] = {
+    def _request(self, prompt: str, system_prompt: str) -> tuple[str, dict[str, Any], dict[str, str]]:
+        """URL, JSON body and headers for the configured backend."""
+        if Config.INFERENCE_BACKEND == "vllm":
+            # vLLM's OpenAI-compatible /v1/chat/completions endpoint
+            return self.vllm_url, {
+                "model": Config.MODEL_NAME,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt}
+                ],
+                "temperature": 0.0,
+                "max_tokens": 1024
+            }, {"Content-Type": "application/json", "Authorization": f"Bearer {Config.VLLM_API_KEY}"}
+        return self.ollama_url, {
             "model": Config.MODEL_NAME,
             "prompt": prompt,
             "system": system_prompt,
@@ -103,30 +63,60 @@ class LLMService:
             "options": {
                 "temperature": 0.0  # Set temperature to 0 for factual consistency
             }
-        }
-        langfuse_context.update_current_observation(
-            model=Config.MODEL_NAME,
-            input=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
-        )
-        try:
-            response = requests.post(self.ollama_url, json=payload, timeout=60)
-            response.raise_for_status()
-            result = response.json().get("response", "").strip()
-            langfuse_context.update_current_observation(output=result)
-            return result
-        except Exception as e:
-            logger.error(f"Ollama API call failed: {e}")
-            raise LLMServiceError(
-                f"Unable to reach the LLM service at {Config.OLLAMA_HOST}: {e}"
-            ) from e
+        }, {"Content-Type": "application/json"}
 
-    def generate(self, prompt: str, system_prompt: str) -> str:
-        """Unified LLM generation routing to configured backend (Ollama or vLLM)."""
+    @staticmethod
+    def _parse(data: Any) -> str:
         if Config.INFERENCE_BACKEND == "vllm":
-            return self.call_vllm(prompt, system_prompt)
-        return self.call_ollama(prompt, system_prompt)
+            return data["choices"][0]["message"]["content"].strip()
+        return data.get("response", "").strip()
+
+    @staticmethod
+    def _outage(exc: Exception) -> LLMServiceError:
+        host = Config.VLLM_API_URL if Config.INFERENCE_BACKEND == "vllm" else Config.OLLAMA_HOST
+        logger.error(f"{Config.INFERENCE_BACKEND} API call failed: {exc}")
+        return LLMServiceError(f"Unable to reach the LLM service at {host}: {exc}")
+
+    @staticmethod
+    def _trace_input(prompt: str, system_prompt: str) -> None:
+        tracing_client().update_current_generation(
+            model=Config.MODEL_NAME,
+            input=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+        )
+
+    # ---- completions ----
 
     @observe(as_type="generation")
+    def generate(self, prompt: str, system_prompt: str) -> str:
+        """Blocking completion from the configured backend (Ollama or vLLM)."""
+        url, payload, headers = self._request(prompt, system_prompt)
+        self._trace_input(prompt, system_prompt)
+        try:
+            response = self._client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            result = self._parse(response.json())
+        except _BACKEND_ERRORS as exc:
+            raise self._outage(exc) from exc
+        tracing_client().update_current_generation(output=result)
+        return result
+
+    @observe(as_type="generation")
+    async def agenerate(self, prompt: str, system_prompt: str) -> str:
+        """Async completion; the event loop stays free while the model generates."""
+        url, payload, headers = self._request(prompt, system_prompt)
+        self._trace_input(prompt, system_prompt)
+        try:
+            # A client per call: an AsyncClient is bound to the event loop that created it.
+            async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
+                response = await client.post(url, json=payload, headers=headers)
+            response.raise_for_status()
+            result = self._parse(response.json())
+        except _BACKEND_ERRORS as exc:
+            raise self._outage(exc) from exc
+        tracing_client().update_current_generation(output=result)
+        return result
+
+    @observe(as_type="span")
     def generate_hyde(self, query_text: str) -> str:
         system_prompt = (
             "You are an expert. Write a brief, hypothetical answer to the user's question. "
@@ -134,12 +124,11 @@ class LLMService:
         )
         return self.generate(query_text, system_prompt)
 
-    @observe(as_type="generation")
-    def generate_answer(self, query_text: str, retrieved_chunks: list[dict[str, Any]]) -> tuple[str, list[str]]:
-        """
-        Formats the prompt, calls the LLM, and validates citations.
-        Returns a tuple of (validated_answer, list_of_valid_cited_files).
-        """
+    # ---- grounded answers ----
+
+    @staticmethod
+    def _gate(retrieved_chunks: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+        """The fixed answer when there is nothing (confident) to answer from, else None."""
         if not retrieved_chunks:
             return NO_RELEVANT_INFO_ANSWER, []
 
@@ -147,8 +136,12 @@ class LLMService:
         top_chunk = retrieved_chunks[0]
         top_score = top_chunk.get("rerank_score")
         if top_chunk.get("reranked") is False or top_score is None or float(top_score) < -3.0:
-            return "I don't have enough confident context to answer this question accurately.", []
+            return LOW_CONFIDENCE_ANSWER, []
+        return None
 
+    @staticmethod
+    def _answer_prompts(query_text: str, retrieved_chunks: list[dict[str, Any]]) -> tuple[str, str, set[str]]:
+        """(prompt, system prompt, filenames the answer may cite)."""
         # 1. Build the context string with explicit prompt-injection delimiters
         context_items = []
         valid_filenames = set()
@@ -182,11 +175,11 @@ class LLMService:
             f"User Question: {query_text}\n\n"
             f"Answer:"
         )
+        return prompt, system_prompt, valid_filenames
 
-        # 3. Get answer from LLM
-        raw_answer = self.generate(prompt, system_prompt)
-
-        # 4. Citation Validation Guardrail
+    @staticmethod
+    def _validate_citations(raw_answer: str, valid_filenames: set[str]) -> tuple[str, list[str]]:
+        """Citation guardrail: drops citations of documents that were not retrieved."""
         # Find all citations matching [Source: filename]
         citations = re.findall(r"\[Source:\s*([^\]]+)\]", raw_answer)
 
@@ -216,3 +209,26 @@ class LLMService:
         validated_answer = re.sub(r'\s+', ' ', validated_answer).strip()
 
         return validated_answer, list(set(valid_citations))
+
+    @observe(as_type="span")
+    def generate_answer(self, query_text: str, retrieved_chunks: list[dict[str, Any]]) -> tuple[str, list[str]]:
+        """
+        Formats the prompt, calls the LLM, and validates citations.
+        Returns a tuple of (validated_answer, list_of_valid_cited_files).
+        """
+        gated = self._gate(retrieved_chunks)
+        if gated is not None:
+            return gated
+        prompt, system_prompt, valid_filenames = self._answer_prompts(query_text, retrieved_chunks)
+        return self._validate_citations(self.generate(prompt, system_prompt), valid_filenames)
+
+    @observe(as_type="span")
+    async def agenerate_answer(
+        self, query_text: str, retrieved_chunks: list[dict[str, Any]]
+    ) -> tuple[str, list[str]]:
+        """Async `generate_answer`, used by the /query endpoint."""
+        gated = self._gate(retrieved_chunks)
+        if gated is not None:
+            return gated
+        prompt, system_prompt, valid_filenames = self._answer_prompts(query_text, retrieved_chunks)
+        return self._validate_citations(await self.agenerate(prompt, system_prompt), valid_filenames)

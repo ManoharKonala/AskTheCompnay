@@ -79,8 +79,31 @@ def init_qdrant():
             logger.info(f"Qdrant collection '{COLLECTION_NAME}' created with dense (1024) and sparse vector configs.")
         else:
             logger.info(f"Qdrant collection '{COLLECTION_NAME}' already exists.")
+        scope_qdrant_points_to_workspaces(qdrant_client)
     except Exception as e:
         logger.warning(f"Could not initialize Qdrant collection: {e}")
+
+
+def scope_qdrant_points_to_workspaces(client: QdrantClient) -> None:
+    """Indexes workspace_id and moves points ingested before workspaces existed into the default one.
+
+    Search always filters on workspace_id, so a point without it would otherwise be invisible.
+    Idempotent: only points with no workspace_id are touched.
+    """
+    from src.db.models import DEFAULT_WORKSPACE_ID
+
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="workspace_id",
+        field_schema=rest.PayloadSchemaType.INTEGER,
+    )
+    client.set_payload(
+        collection_name=COLLECTION_NAME,
+        payload={"workspace_id": DEFAULT_WORKSPACE_ID},
+        points=rest.FilterSelector(
+            filter=rest.Filter(must=[rest.IsEmptyCondition(is_empty=rest.PayloadField(key="workspace_id"))])
+        ),
+    )
 
 def init_dbs():
     init_postgres()

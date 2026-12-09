@@ -1,6 +1,8 @@
+import datetime
 import logging
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import worker_init
 
 from config import Config
@@ -22,6 +24,13 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # Run by the celery-beat service in docker-compose.yml.
+    beat_schedule={
+        "purge-expired-audit-logs": {
+            "task": "purge_expired_audit_logs",
+            "schedule": crontab(hour=3, minute=15),
+        },
+    },
 )
 
 # Worker-level singleton: the heavy BGE-M3 model is loaded ONCE per worker
@@ -52,8 +61,13 @@ def ingest_file_task(
     filepath: str,
     source_type: str,
     allowed_groups: list[str] | None = None,
+    workspace_id: int | None = None,
 ):
     global _pipeline
+    from src.db.models import DEFAULT_WORKSPACE_ID
+
+    # Tasks queued before workspaces existed carry no workspace and belong to the default one.
+    workspace = workspace_id if workspace_id is not None else DEFAULT_WORKSPACE_ID
     validated_groups = validate_allowed_groups(allowed_groups)
     logger.info(f"Starting async ingestion for {filepath} (attempt {self.request.retries + 1}/{self.max_retries + 1})")
     from src.db.connection import SessionLocal
@@ -66,7 +80,7 @@ def ingest_file_task(
 
     db = SessionLocal()
     try:
-        _pipeline.ingest_file(db, filepath, source_type, allowed_groups=validated_groups)
+        _pipeline.ingest_file(db, filepath, source_type, allowed_groups=validated_groups, workspace_id=workspace)
         return {"status": "success", "filepath": filepath, "retries": self.request.retries}
     except Exception as exc:
         logger.error(f"Error during ingestion of {filepath} (retry {self.request.retries}/{self.max_retries}): {exc}")
@@ -77,6 +91,7 @@ def ingest_file_task(
                 failed_record = FailedIngestion(
                     filepath=filepath,
                     source_type=source_type,
+                    workspace_id=workspace,
                     allowed_groups=validated_groups,
                     error_message=str(exc),
                     retry_count=self.request.retries,
@@ -91,3 +106,24 @@ def ingest_file_task(
     finally:
         db.close()
 
+
+@celery_app.task(name="purge_expired_audit_logs")
+def purge_expired_audit_logs() -> int:
+    """Deletes query audit logs older than AUDIT_RETENTION_DAYS (0 keeps them). Returns rows deleted.
+
+    Admin events (uploads, group changes, DLQ retries) are a separate record and are not purged.
+    """
+    from src.db import connection as db_connection
+    from src.db.models import AuditLog
+
+    if Config.AUDIT_RETENTION_DAYS <= 0:
+        return 0
+    cutoff = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=Config.AUDIT_RETENTION_DAYS)
+    db = db_connection.SessionLocal()
+    try:
+        deleted = db.query(AuditLog).filter(AuditLog.timestamp < cutoff).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    logger.info("Audit retention: deleted %s query logs older than %s days.", deleted, Config.AUDIT_RETENTION_DAYS)
+    return deleted

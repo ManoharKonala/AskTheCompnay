@@ -36,9 +36,10 @@ def test_acl_filter_building(mocker):
     query_filter = call_kwargs.get("query_filter")
 
     assert query_filter is not None
-    # The filter should be a rest.Filter with a must condition for "allowed_groups"
-    condition = query_filter.must[0]
-    assert condition.key == "allowed_groups"
+    # The filter must scope to the workspace and to the caller's groups
+    conditions = {c.key: c for c in query_filter.must}
+    assert conditions["workspace_id"].match.value == 1
+    condition = conditions["allowed_groups"]
 
     # The any values should contain "Public" and "HR"
     assert "Public" in condition.match.any
@@ -63,6 +64,7 @@ def test_semantic_cache_logic(mocker):
     service.redisvl_index.query.return_value = [{
         "response_text": "cached response",
         "allowed_groups": "HR,Public",
+        "workspace_id": "1",  # entries are cached per workspace
         "vector_distance": 0.1 # Below the 0.15 threshold
     }]
 
@@ -78,6 +80,7 @@ def test_semantic_cache_logic(mocker):
     service.redisvl_index.query.return_value = [{
         "response_text": "multi-group secret",
         "allowed_groups": "HR,Engineering",
+        "workspace_id": "1",  # entries are cached per workspace
         "vector_distance": 0.1
     }]
     assert service.semantic_cache_lookup("query", ["Engineering"]) is None
@@ -87,6 +90,7 @@ def test_semantic_cache_logic(mocker):
     service.redisvl_index.query.return_value = [{
         "response_text": "untagged response",
         "allowed_groups": "",
+        "workspace_id": "1",  # entries are cached per workspace
         "vector_distance": 0.1
     }]
     assert service.semantic_cache_lookup("query", ["Public"]) is None
@@ -95,6 +99,7 @@ def test_semantic_cache_logic(mocker):
     service.redisvl_index.query.return_value = [{
         "response_text": "secret cached response",
         "allowed_groups": "Management",
+        "workspace_id": "1",  # entries are cached per workspace
         "vector_distance": 0.1
     }]
 
@@ -109,11 +114,13 @@ def test_semantic_cache_logic(mocker):
         {
             "response_text": "management secret",
             "allowed_groups": "Management",
+            "workspace_id": "1",  # entries are cached per workspace
             "vector_distance": 0.05,
         },
         {
             "response_text": "public answer",
             "allowed_groups": "Public",
+            "workspace_id": "1",  # entries are cached per workspace
             "vector_distance": 0.10,
         },
     ]
@@ -259,15 +266,15 @@ def test_f009_lsh_redis_url_parsing_and_version_reupload(tmp_path, monkeypatch):
             {"chunk_index": 0, "text_content": same_text, "allowed_groups": ["HR"]}
         ]
         pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
-        assert "confluence:policy.md:v1:0" in inmem_lsh
+        assert "ws1|confluence:policy.md:v1:0" in inmem_lsh
 
         # Re-uploading identical/similar content as a new version MUST succeed without collision
         pipeline.ingest_file(db, str(sample_file), "confluence", allowed_groups=["HR"])
         docs = db.query(Document).order_by(Document.version.asc()).all()
         assert len(docs) == 2
         assert docs[1].is_active == 1
-        assert "confluence:policy.md:v1:0" not in inmem_lsh
-        assert "confluence:policy.md:v2:0" in inmem_lsh
+        assert "ws1|confluence:policy.md:v1:0" not in inmem_lsh
+        assert "ws1|confluence:policy.md:v2:0" in inmem_lsh
 
         # Uploading a DIFFERENT file with identical content MUST still be deduplicated
         dup_file = tmp_path / "policy_copy.md"
