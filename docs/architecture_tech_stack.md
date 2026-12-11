@@ -1,592 +1,285 @@
 # AskTheCompany — Architecture & Tech Stack Reference
 
-> **Version:** 1.0 — Final Architecture Sign-Off  
-> **Last Updated:** 29 June 2026  
-> **Problem Code:** E3 · LLM Systems & Applied GenAI  
-> **Stack Philosophy:** 🔓 100% Open Source · Zero Paid APIs · Full On-Premise Capability
+> **Scope:** the system as built on this branch. Design rationale is in [design_doc.md](design_doc.md);
+> planned work is only in its [Roadmap](design_doc.md#7-roadmap).
+> **Problem Code:** E3 · LLM Systems & Applied GenAI · 100% open source, self-hosted.
+
+## Contents
+
+1. [System overview](#1-system-overview)
+2. [Services and ports](#2-services-and-ports)
+3. [Libraries](#3-libraries)
+4. [Ingestion pipeline](#4-ingestion-pipeline)
+5. [Query pipeline](#5-query-pipeline)
+6. [Data model](#6-data-model)
+7. [API surface](#7-api-surface)
+8. [Security](#8-security)
+9. [Observability](#9-observability)
+10. [Configuration](#10-configuration)
 
 ---
 
-## Table of Contents
+## 1. System overview
 
-1. [System Overview](#1-system-overview)
-2. [Architecture Diagrams](#2-architecture-diagrams)
-3. [Component Deep Dive](#3-component-deep-dive)
-4. [Tech Stack Summary Table](#4-tech-stack-summary-table)
-5. [Data Flow: Ingestion Pipeline](#5-data-flow-ingestion-pipeline)
-6. [Data Flow: Query Pipeline](#6-data-flow-query-pipeline)
-7. [Security Architecture](#7-security-architecture)
-8. [Observability Architecture](#8-observability-architecture)
-9. [Deployment Architecture](#9-deployment-architecture)
-10. [Design Decision Log](#10-design-decision-log)
+Two decoupled paths share PostgreSQL, Qdrant and Redis:
 
----
-
-## 1. System Overview
-
-AskTheCompany is architected as **two decoupled subsystems** connected by a message queue:
-
-| Subsystem | Responsibility | Latency Profile |
+| Path | Runs in | Work |
 |:---|:---|:---|
-| **Ingestion Pipeline** | Parse, redact, deduplicate, embed, and index documents | Batch / Async (seconds–minutes per document) |
-| **Query API** | Authenticate, cache-check, retrieve, rerank, guard, synthesize | Real-time (< 5s cold, < 200ms cached) |
-
-This separation ensures that uploading a 200-page scanned PDF **never** blocks a user searching for "Q3 revenue targets."
-
----
-
-## 2. Architecture Diagrams
-
-### 2.1 Full System Architecture (C4 Level 2 — Container Diagram)
-
-```mermaid
-graph TD
-    subgraph External["📂 Data Sources"]
-        A1[Confluence Markdown]
-        A2[Scanned PDFs]
-        A3[Slack JSON Exports]
-        A4[Excel Spreadsheets]
-    end
-
-    subgraph Ingestion["⚙️ Ingestion Pipeline (Async)"]
-        B[FastAPI — Ingestion Endpoint]
-        C[Celery + Redis — Task Queue]
-        D{Data Type Router}
-        E[PaddleOCR / Tesseract — OCR Engine]
-        F[Unstructured.io / LlamaParse — Table Parser]
-        G[Direct Text Extractor]
-        H[Microsoft Presidio — PII Redaction]
-        I[Chunking Engine — Recursive + Table-Aware]
-        J[MinHash / LSH — Near-Duplicate Filter]
-        K[BGE-M3 — Dense + Sparse Embedding]
-    end
-
-    subgraph Storage["💾 Storage Layer"]
-        L[(Qdrant — Hybrid Vector Index)]
-        M[(PostgreSQL — ACLs, Users, Doc Versions)]
-        N[MinIO — Raw File Object Storage]
-    end
-
-    subgraph Query["🔍 Query Pipeline (Real-Time)"]
-        O[FastAPI — Query Gateway]
-        P[JWT Auth Middleware]
-        Q{RedisVL — Semantic Cache}
-        R[Query Rewriter — HyDE]
-        S[Qdrant — Hybrid Search + ACL Filter]
-        T[BGE-Reranker-v2-m3 — Cross-Encoder]
-        U[Guardrails — Confidence Gate + Citation Validator]
-        V[Llama 3.1 8B via Ollama — LLM Synthesis]
-    end
-
-    subgraph Frontend["🖥️ User Interface"]
-        W[Streamlit — Search / Source Lineage / Admin]
-    end
-
-    subgraph Observability["📊 Observability"]
-        X[Langfuse — LLM Tracing & Eval]
-        Y[Prometheus + Grafana — System Metrics]
-    end
-
-    A1 & A2 & A3 & A4 --> B
-    B --> C --> D
-    D -->|Images/Scans| E
-    D -->|Tables/Excel| F
-    D -->|Text/Slack| G
-    E & F & G --> H --> I --> J --> K
-    K --> L
-    K --> M
-    B --> N
-
-    O --> P --> Q
-    Q -->|Cache Hit| W
-    Q -->|Cache Miss| R --> S --> T --> U --> V --> W
-
-    V -.- X
-    L & O & C -.- Y
-    M -.->|Doc Update Event| Q
-```
-
-### 2.2 Simplified Data Flow (Linear View)
-
-```mermaid
-flowchart LR
-    A[Raw Document] --> B[OCR / Parse]
-    B --> C[PII Redaction]
-    C --> D[Chunk]
-    D --> E[Dedup]
-    E --> F[Embed: BGE-M3]
-    F --> G[Index: Qdrant]
-
-    H[User Query] --> I[Auth + Cache]
-    I --> J[Rewrite: HyDE]
-    J --> K[Search: Qdrant Hybrid]
-    K --> L[Rerank: BGE-Reranker]
-    L --> M[Guard: Confidence Gate]
-    M --> N[Synthesize: Llama 3.1]
-    N --> O[Response + Citations]
-```
-
----
-
-## 3. Component Deep Dive
-
-### 3.1 Embedding Model — BGE-M3
-
-| Property | Value |
-|:---|:---|
-| **Model** | `BAAI/bge-m3` |
-| **License** | MIT |
-| **Dense Dimensions** | 1024 |
-| **Sparse Output** | SPLADE-like lexical weights |
-| **Max Tokens** | 8192 |
-| **Memory** | ~2 GB RAM |
-| **Languages** | 100+ (multilingual) |
-
-**Why BGE-M3?** It produces **both** dense semantic vectors and sparse lexical-weight vectors in a **single forward pass**. This eliminates the need for a separate BM25 index (like `rank-bm25`) which would be in-memory, non-persistent, and a scalability bottleneck. Both vector types are stored natively in Qdrant and queried together via Reciprocal Rank Fusion (RRF).
-
----
-
-### 3.2 LLM — Llama 3.1 8B Instruct via Ollama
-
-| Property | Value |
-|:---|:---|
-| **Model** | `meta-llama/Llama-3.1-8B-Instruct` |
-| **License** | Llama 3.1 Community License |
-| **Runner** | Ollama (local inference server) |
-| **VRAM Required** | ~6 GB (GPU) or ~8 GB (CPU mode) |
-| **Context Window** | 128K tokens |
-| **API Cost** | $0 — runs entirely locally |
-
-**Why Ollama + Llama 3.1?**
-- **Zero data leakage** — no document content or queries leave the network.
-- **Zero API cost** — no per-token billing.
-- **Zero vendor lock-in** — swap to Mistral, Gemma, or Qwen with a single config change.
-- 128K context window is large enough for multi-chunk synthesis with full table inclusion.
-
-**Fallback Chain:**
-```
-Primary:   Ollama → Llama-3.1-8B-Instruct   (always available)
-Fallback:  Ollama → Llama-3.1-70B-Instruct   (if GPU ≥ 48GB available)
-Optional:  OpenAI → GPT-4o-mini               (user opt-in only, not default)
-```
-
----
-
-### 3.3 Vector Database — Qdrant
-
-| Property | Value |
-|:---|:---|
-| **Version** | Latest stable |
-| **License** | Apache 2.0 |
-| **Search Type** | Hybrid: Dense (HNSW) + Sparse (inverted index) |
-| **Fusion** | Reciprocal Rank Fusion (RRF) |
-| **ACL Filtering** | Payload-based `must` filter on `allowed_groups` field |
-| **Persistence** | Disk-backed (survives restarts) |
-| **API** | REST + gRPC |
-
-**Why Qdrant over Pinecone/Weaviate/Chroma?**
-- **Native hybrid search** — no external BM25 needed.
-- **Payload filtering at query time** — ACLs enforced at the DB level, not post-retrieval.
-- **Self-hostable** — runs in Docker, no cloud dependency.
-- **Performance** — HNSW with quantization handles millions of vectors on a single node.
-
-**Collection Schema:**
-```json
-{
-  "collection_name": "askthecompany",
-  "vectors": {
-    "dense": { "size": 1024, "distance": "Cosine" },
-    "sparse": { "type": "sparse" }
-  },
-  "payload_schema": {
-    "source_id":       "keyword",
-    "source_type":     "keyword",
-    "allowed_groups":  "keyword[]",
-    "is_active":       "bool",
-    "doc_version":     "integer",
-    "chunk_text":      "text",
-    "created_at":      "datetime"
-  }
-}
-```
-
----
-
-### 3.4 Re-Ranking — BGE-Reranker-v2-m3
-
-| Property | Value |
-|:---|:---|
-| **Model** | `BAAI/bge-reranker-v2-m3` |
-| **License** | MIT |
-| **Type** | Cross-encoder (query + passage scored jointly) |
-| **Runs On** | CPU (no GPU required) |
-| **Latency** | ~50–100ms for top-25 passages |
-| **Memory** | ~1.5 GB RAM |
-
-**How it's used:** After Qdrant returns the top-25 hybrid search results, the reranker scores each `(query, chunk)` pair with a cross-encoder and re-orders them by relevance. Only the top-5 highest-scoring chunks are passed to the LLM for synthesis. This dramatically reduces noise in the LLM's context window.
-
----
-
-### 3.5 Chunking Strategy
-
-| Data Type | Method | Chunk Size | Overlap | Rationale |
-|:---|:---|:---|:---|:---|
-| Prose (Confluence, Slack) | `RecursiveCharacterTextSplitter` | 512 tokens | 64 tokens (12.5%) | Sweet spot for BGE-M3 embedding quality |
-| Tables (Excel, PDF tables) | Full table as single chunk (Markdown) | Variable | None | Splitting tables loses header-row context |
-| Mixed (PDF with text + tables) | Hybrid: parse tables separately, chunk remaining prose | 512 / Variable | 64 / None | LlamaParse extracts tables; rest is recursive |
-
-**Why 512 tokens?** BGE-M3's embedding quality peaks at 256–512 tokens. Larger chunks dilute relevance; smaller chunks lose coherence. The 12.5% overlap ensures sentences at chunk boundaries are not lost.
-
----
-
-### 3.6 PII Redaction — Microsoft Presidio
-
-| Property | Value |
-|:---|:---|
-| **License** | MIT |
-| **Entities Detected** | 30+ (SSN, credit cards, emails, phone numbers, names, addresses, etc.) |
-| **Customizable** | Yes — add domain-specific entities (employee IDs, internal project codes) |
-| **Position in Pipeline** | **After** parsing, **before** embedding and LLM |
-
-**Why?** Sending raw enterprise documents to *any* model (even local) without PII stripping is a compliance risk. Presidio runs in-process, adds <50ms per chunk, and is fully customizable for domain-specific entities.
-
----
-
-### 3.7 Semantic Cache — RedisVL
-
-| Property | Value |
-|:---|:---|
-| **License** | MIT |
-| **Backend** | Redis with vector similarity search |
-| **Cache Key** | Embedding of the user query |
-| **Similarity Threshold** | Cosine similarity ≥ 0.95 → cache hit |
-| **TTL** | 24 hours (default) |
-| **Invalidation** | Source-ID based eviction on document re-ingestion |
-
-**Performance Impact:**
-| Metric | Cold (Cache Miss) | Warm (Cache Hit) |
-|:---|:---|:---|
-| Latency | ~3–5 seconds | ~50 milliseconds |
-| LLM Tokens Used | ~2000 | 0 |
-| Cost | Compute + RAM | Negligible |
-
----
-
-### 3.8 Guardrails Engine
-
-Two layers of protection between retrieval and the user:
-
-**Layer 1 — Confidence Gate (Pre-Synthesis):**
-```
-IF max_rerank_score < 0.25:
-    RETURN "I don't have enough information to answer this confidently."
-    DO NOT call the LLM.
-```
-This prevents the LLM from being forced to synthesize an answer from irrelevant context.
-
-**Layer 2 — Citation Validator (Post-Synthesis):**
-```
-FOR each [Source N] in LLM response:
-    VERIFY that Source N maps to a real retrieved chunk ID
-    IF unmapped → strip the citation
-IF >50% of citations invalid:
-    FLAG response for human review
-```
-
----
-
-### 3.9 Task Queue — Celery + Redis
-
-| Property | Value |
-|:---|:---|
-| **Broker** | Redis |
-| **Backend** | Redis |
-| **License** | BSD |
-| **Workers** | Configurable (default: 4 concurrent) |
-| **Retry Policy** | 3 retries with exponential backoff |
-
-**Task Types:**
-| Task | Priority | Avg. Duration |
-|:---|:---|:---|
-| `ingest_pdf_ocr` | Low | 30–120s (depends on page count) |
-| `ingest_excel` | Medium | 5–15s |
-| `ingest_slack_json` | Medium | 2–5s |
-| `ingest_markdown` | High | 1–3s |
-| `reindex_document` | Low | 10–60s |
-
----
-
-### 3.10 Metadata & ACL Store — PostgreSQL
-
-| Table | Purpose |
-|:---|:---|
-| `users` | User ID, email, hashed password |
-| `roles` | Role definitions (HR, Finance, Engineering, etc.) |
-| `user_roles` | Many-to-many mapping of users to roles |
-| `documents` | Document metadata, source_id, current version, source_type |
-| `document_versions` | Version history with MinIO object paths |
-| `ingestion_logs` | Audit trail: who uploaded what, when, parsing status |
-
----
-
-### 3.11 Object Storage — MinIO
-
-| Property | Value |
-|:---|:---|
-| **License** | AGPLv3 |
-| **API** | S3-compatible |
-| **Purpose** | Store raw source files (PDFs, Excel, Slack JSON) |
-| **Path Convention** | `/{source_type}/{doc_id}/v{N}/{filename}` |
-
-Raw files are stored separately from their vector representations. This enables re-processing with improved parsers without re-uploading, and provides an audit trail of original documents.
-
----
-
-### 3.12 Observability Stack
-
-#### Langfuse (LLM-Specific Tracing)
-| What It Tracks | Why |
-|:---|:---|
-| Full prompt sent to LLM | Debug hallucinations |
-| Retrieved chunk IDs + scores | Verify retrieval quality |
-| Reranker scores per chunk | Identify reranking failures |
-| Token usage per request | Cost monitoring |
-| Latency per pipeline stage | Bottleneck identification |
-| User feedback (thumbs up/down) | Quality improvement loop |
-
-#### Prometheus + Grafana (System Metrics)
-| Metric | Alert Threshold |
-|:---|:---|
-| API P95 latency | > 8 seconds |
-| Celery queue depth | > 100 pending tasks |
-| Qdrant memory usage | > 80% allocated RAM |
-| Ollama inference latency | > 10 seconds per request |
-| Redis cache hit rate | < 20% (review cache config) |
-| Failed ingestion tasks | > 5% error rate |
-
----
-
-## 4. Tech Stack Summary Table
-
-| # | Layer | Component | Technology | License | Cost |
-|:---|:---|:---|:---|:---|:---|
-| 1 | Embedding | Dense + Sparse Vectors | `BGE-M3` | MIT | **Free** |
-| 2 | LLM | Text Synthesis | `Llama 3.1 8B` + `Ollama` | Community / MIT | **Free** |
-| 3 | Vector DB | Hybrid Search + ACL | `Qdrant` | Apache 2.0 | **Free** |
-| 4 | Relational DB | ACLs, Users, Versions | `PostgreSQL` | PostgreSQL | **Free** |
-| 5 | Object Storage | Raw Files | `MinIO` | AGPLv3 | **Free** |
-| 6 | OCR | Scanned PDF Text Extraction | `PaddleOCR` / `Tesseract` | Apache 2.0 | **Free** |
-| 7 | Table Parser | Structured Table Extraction | `Unstructured.io` | Apache 2.0 | **Free** |
-| 8 | Task Queue | Async Job Processing | `Celery` + `Redis` | BSD | **Free** |
-| 9 | PII Redaction | Privacy Compliance | `Microsoft Presidio` | MIT | **Free** |
-| 10 | Re-Ranking | Cross-Encoder Precision | `BGE-Reranker-v2-m3` | MIT | **Free** |
-| 11 | Semantic Cache | Query-Level Caching | `RedisVL` | MIT | **Free** |
-| 12 | Orchestration | Pipeline Framework | `LlamaIndex` | MIT | **Free** |
-| 13 | API Layer | REST Gateway | `FastAPI` | MIT | **Free** |
-| 14 | LLM Observability | Tracing & Eval | `Langfuse` | MIT | **Free** |
-| 15 | System Metrics | Dashboards & Alerts | `Prometheus` + `Grafana` | Apache 2.0 | **Free** |
-| 16 | Frontend | User Interface | `Streamlit` | Apache 2.0 | **Free** |
-| 17 | Evaluation | RAG Quality Metrics | `RAGAS` | Apache 2.0 | **Free** |
-| 18 | Containerisation | Deployment | `Docker` + `Docker Compose` | Apache 2.0 | **Free** |
-| | | | | **Total Monthly Cost** | **$0** |
-
----
-
-## 5. Data Flow: Ingestion Pipeline
-
-```mermaid
-sequenceDiagram
-    participant User as Admin / Uploader
-    participant API as FastAPI (Ingestion)
-    participant MinIO as MinIO (Object Store)
-    participant Queue as Celery + Redis
-    participant Worker as Ingestion Worker
-    participant Presidio as PII Redactor
-    participant Embedder as BGE-M3
-    participant Qdrant as Qdrant (Vector DB)
-    participant PG as PostgreSQL
-
-    User->>API: POST /ingest (file + metadata + ACL groups)
-    API->>MinIO: Store raw file (/{type}/{id}/v{N}/{file})
-    API->>PG: Insert document record (source_id, version, groups)
-    API->>Queue: Enqueue ingestion task
-    Queue->>Worker: Dispatch task
-
-    Worker->>Worker: Route by file type (OCR / Table / Text)
-    Worker->>Worker: Parse → raw text chunks
-    Worker->>Presidio: Redact PII entities
-    Presidio-->>Worker: Clean text chunks
-    Worker->>Worker: Chunk (512 tok recursive / full table)
-    Worker->>Worker: MinHash dedup filter
-    Worker->>Embedder: Generate dense + sparse vectors
-    Embedder-->>Worker: Vectors (1024-dim + sparse)
-    Worker->>Qdrant: Upsert chunks (vectors + ACL payload)
-    Worker->>PG: Update ingestion status → "completed"
-```
-
----
-
-## 6. Data Flow: Query Pipeline
-
-```mermaid
-sequenceDiagram
-    participant User as End User
-    participant UI as Streamlit
-    participant API as FastAPI (Query)
-    participant Auth as JWT + PostgreSQL
-    participant Cache as RedisVL (Semantic Cache)
-    participant Qdrant as Qdrant (Hybrid Search)
-    participant Reranker as BGE-Reranker-v2-m3
-    participant Guard as Guardrails Engine
-    participant LLM as Ollama (Llama 3.1)
-    participant Langfuse as Langfuse (Tracing)
-
-    User->>UI: Submit query
-    UI->>API: POST /query (query + JWT token)
-    API->>Auth: Validate JWT → fetch user roles from PG
-    Auth-->>API: roles: [HR, Finance]
-
-    API->>Cache: Check semantic cache (embed query → cosine search)
-    alt Cache Hit (similarity ≥ 0.95)
-        Cache-->>API: Cached response
-        API-->>UI: Return cached answer
-    else Cache Miss
-        API->>API: Query Rewrite (HyDE: generate hypothetical answer)
-        API->>Qdrant: Hybrid search (dense + sparse + ACL filter)
-        Qdrant-->>API: Top-25 chunks (ACL-filtered)
-        API->>Reranker: Score (query, chunk) pairs
-        Reranker-->>API: Top-5 re-ranked chunks
-
-        API->>Guard: Confidence Gate check
-        alt max_score < 0.25
-            Guard-->>API: REFUSE — insufficient confidence
-            API-->>UI: "I don't have enough information..."
-        else max_score ≥ 0.25
-            API->>LLM: Synthesize answer from top-5 chunks
-            LLM-->>API: Answer with [Source N] citations
-            API->>Guard: Citation Validator
-            Guard-->>API: Validated response
-            API->>Cache: Store in semantic cache
-            API->>Langfuse: Log full trace
-            API-->>UI: Final answer + inline citations
-        end
-    end
-```
-
----
-
-## 7. Security Architecture
+| Ingestion | `api` (accepts upload) → `celery-worker` | store original, parse, redact, dedupe, embed, index |
+| Query | `api` | authenticate, cache check, HyDE, hybrid search, rerank, guard, generate, audit |
+
+A large or slow upload never blocks queries: the API only stores the file in MinIO and queues a
+task.
 
 ```mermaid
 graph LR
-    subgraph Perimeter["🔒 Security Perimeter"]
-        A[JWT Authentication] --> B[Role-Based Access Control]
-        B --> C[DB-Level ACL Filtering]
-        C --> D[PII Redaction: Presidio]
-        D --> E[Local LLM: No External API]
+    subgraph Clients
+        FE[Next.js app :3000]
+        ST[Streamlit :8501]
     end
+    subgraph App
+        API[FastAPI api :8000]
+        W[celery-worker]
+        B[celery-beat]
+    end
+    subgraph Data
+        PG[(PostgreSQL)]
+        Q[(Qdrant)]
+        R[(Redis)]
+        M[(MinIO)]
+    end
+    subgraph Models
+        OL[Ollama / vLLM]
+    end
+    subgraph Observability
+        LF[Langfuse web + worker]
+        PR[Prometheus] --> GR[Grafana]
+    end
+    IDP[OIDC IdP, e.g. Keycloak]
 
-    F[User Request] --> A
-    E --> G[Safe Response]
+    FE & ST --> API
+    FE -. PKCE login .-> IDP
+    API --> PG & Q & R & M & OL
+    API -- tasks --> R --> W
+    B -- schedule --> R
+    W --> PG & Q & R & M
+    API -. traces .-> LF
+    PR -. scrape /metrics .-> API
+    API -. JWKS .-> IDP
 ```
 
-| Layer | Mechanism | Threat Mitigated |
+---
+
+## 2. Services and ports
+
+All from `docker-compose.yml`; images are pinned.
+
+| Service | Image | Host port | Role |
+|:---|:---|:---|:---|
+| `api` | built from `Dockerfile` (python:3.11.11-slim) | 8000 | FastAPI; applies Alembic migrations on start |
+| `celery-worker` | same image | — | ingestion tasks |
+| `celery-beat` | same image | — | daily audit-log retention job |
+| `frontend` | built from `frontend/Dockerfile` (node:20.18-alpine) | 3000 | Next.js 16 app |
+| `streamlit` | same API image | 8501 | Streamlit console (`src/app.py`) |
+| `postgres` | postgres:15.10-alpine | 5432 | users, workspaces, documents, audit, DLQ, admin events |
+| `qdrant` | qdrant/qdrant:v1.15.4 | 6333, 6334 | dense + sparse vectors with ACL payloads |
+| `redis` | redis:7.4.1-alpine | 6379 | Celery broker, semantic cache, MinHash LSH (db 0); Langfuse queues (db 2) |
+| `minio` | minio/minio:RELEASE.2025-02-18T16-25-55Z | 9000, 9001 | uploaded originals (`documents`), Langfuse events (`langfuse`) |
+| `ollama` | ollama/ollama:0.5.12 | 11434 | local LLM (default `llama3.1:8b`) |
+| `keycloak` | quay.io/keycloak/keycloak:24.0.5 | 8080 | optional OIDC IdP (dev mode) |
+| `langfuse-web` | langfuse/langfuse:4.95.0 | 3002 | tracing UI and ingestion API |
+| `langfuse-worker` | langfuse/langfuse-worker:4.95.0 | — | trace processing |
+| `clickhouse` | clickhouse/clickhouse-server:26.3.62.3 | — | Langfuse trace store |
+| `langfuse-postgres` | postgres:15.10-alpine | — | Langfuse's own database |
+| `prometheus` | prom/prometheus:v2.55.1 | 9090 | scrapes `api:8000/metrics` |
+| `grafana` | grafana/grafana:11.3.1 | 3001 | dashboards (none provisioned yet) |
+| `vllm` (commented out) | vllm/vllm-openai:v0.6.6.post1 | 8001 | GPU inference, enable with NVIDIA Container Toolkit |
+
+---
+
+## 3. Libraries
+
+Versions from `requirements.lock` (installed with the CPU PyTorch index) and `frontend/package-lock.json`.
+
+| Area | Package | Version |
 |:---|:---|:---|
-| **Authentication** | JWT tokens validated per request | Unauthorized access |
-| **Authorization** | PostgreSQL role lookup → Qdrant payload filter | Cross-department data leakage |
-| **PII Redaction** | Presidio masks entities before embedding | Compliance violations (GDPR/HIPAA) |
-| **Local Inference** | Ollama runs on-premise | Data exfiltration to third-party APIs |
-| **Audit Logging** | PostgreSQL ingestion logs + Langfuse traces | Forensic investigation & compliance |
+| API | fastapi / starlette / uvicorn | 0.165.2 / 1.10.0 / 0.56.0 |
+| Validation | pydantic | 2.14.4 |
+| Rate limiting | slowapi | 0.1.10 |
+| Auth | pyjwt (local HS256 + OIDC RS256/JWKS), bcrypt | 2.15.1, 4.1.2 |
+| ORM / migrations | sqlalchemy / alembic | 2.0.23 / 1.20.1 |
+| Queue | celery, redis | 5.4.0, 5.0.1 |
+| Parsing | unstructured (PDF `hi_res` with Tesseract, CSV/XLSX) | 0.27.39 |
+| PII | presidio-analyzer / presidio-anonymizer, spacy | 2.2.366, 3.8.18 |
+| Dedup | datasketch (MinHash LSH) | 2.0.0 |
+| Embeddings / reranker | FlagEmbedding (BGE-M3, BGE-Reranker-v2-m3), transformers, torch (CPU) | 1.4.2, 5.27.0, 2.15.0 |
+| Vector client | qdrant-client | 1.15.0 |
+| Semantic cache | redisvl | 0.26.0 |
+| Objects | minio | 7.2.7 |
+| LLM HTTP | httpx | 0.29.0 |
+| Tracing | langfuse (SDK 5, OpenTelemetry) | 5.3.0 |
+| Metrics / logs | prometheus-fastapi-instrumentator, structlog | 8.1.0, 26.1.0 |
+| Console UI | streamlit | 1.68.0 |
+| Web UI | next, react, tailwindcss | 16.5.0, 18.3, 3.4 |
+| Evaluation (separate) | ragas, datasets (`requirements-eval.txt`) | — |
+| OCR extras (optional) | paddleocr, paddlepaddle (`requirements-ocr.txt`) | — |
+
+Not used: LlamaIndex, LlamaParse, LangChain (except inside the optional RAGAS evaluation).
 
 ---
 
-## 8. Observability Architecture
+## 4. Ingestion pipeline
 
 ```mermaid
-graph TD
-    subgraph Application["Application Layer"]
-        A[FastAPI] --> B[Langfuse SDK]
-        C[Celery Workers] --> D[Prometheus Client]
-        E[Qdrant] --> D
-        F[Redis] --> D
-        G[Ollama] --> B
-    end
+sequenceDiagram
+    actor Admin as Admin / ingestor
+    participant API as FastAPI
+    participant MinIO
+    participant Worker as Celery worker
+    participant Presidio
+    participant LSH as MinHash LSH (Redis)
+    participant Qdrant
+    participant PG as PostgreSQL
 
-    subgraph Monitoring["Monitoring Layer"]
-        B --> H[Langfuse Server: LLM Traces]
-        D --> I[Prometheus: Metric Scraping]
-        I --> J[Grafana: Dashboards & Alerts]
-    end
+    Admin->>API: POST /ingest/file (file, allowed_groups)
+    API->>API: validate type, size (MAX_UPLOAD_SIZE_MB), groups, filename
+    API->>MinIO: put documents/<uuid>_<file>
+    API->>PG: admin_events: document.upload
+    API->>Worker: ingest_file_task(path, source_type, groups, workspace_id)
+    Worker->>MinIO: download
+    Worker->>Worker: parse + chunk by structure
+    Worker->>Presidio: redact each chunk
+    Worker->>LSH: skip chunks ≥ 0.9 similar in this workspace
+    Worker->>Worker: BGE-M3 dense + sparse (batched)
+    Worker->>Qdrant: upsert points (groups, workspace_id, is_active, document_id)
+    Worker->>Qdrant: mark previous version is_active=false
+    Worker->>PG: documents v(N+1), document_chunks (single commit)
+    Note over Worker,Qdrant: commit failure → delete the new points (compensation)
+    Note over Worker,PG: 3 failed attempts → failed_ingestions (DLQ)
 ```
 
-**Two complementary systems:**
-- **Langfuse** answers: *"Why did the AI give a bad answer?"* (trace the retrieval → rerank → prompt → response chain)
-- **Prometheus + Grafana** answers: *"Why is the system slow/down?"* (queue depth, memory, latency, error rates)
+Supported uploads: `.md` (headings), `.json` (Slack export, threads split at 10-minute gaps),
+`.csv` / `.xlsx`, `.pdf`.
 
 ---
 
-## 9. Deployment Architecture
-
-### Current Phase: Docker Compose
-
-```yaml
-# docker-compose.yml (simplified)
-services:
-  qdrant:        # Vector DB         — port 6333
-  postgres:      # Metadata DB       — port 5432
-  redis:         # Queue Broker      — port 6379
-  minio:         # Object Storage    — port 9000
-  ollama:        # Local LLM Server  — port 11434
-  fastapi:       # API Gateway       — port 8000
-  celery-worker: # Async Workers     — no exposed port
-  streamlit:     # Frontend UI       — port 8501
-  langfuse:      # LLM Tracing       — port 3000
-  prometheus:    # Metrics Scraper   — port 9090
-  grafana:       # Dashboards        — port 3001
-```
-
-### Future Phase: Kubernetes (Roadmap)
+## 5. Query pipeline
 
 ```mermaid
-graph TD
-    subgraph K8s["Kubernetes Cluster"]
-        A[Ingress Controller / Load Balancer]
-        B[FastAPI Deployment: 2-4 replicas]
-        C[Celery Worker Deployment: HPA by queue depth]
-        D[Qdrant StatefulSet: PVC for persistence]
-        E[PostgreSQL StatefulSet: PVC]
-        F[Redis Deployment]
-        G[Ollama Deployment: GPU node pool]
+sequenceDiagram
+    actor User
+    participant API as FastAPI /query
+    participant Cache as RedisVL cache
+    participant LLM as Ollama / vLLM
+    participant Qdrant
+    participant Rerank as BGE-Reranker
+    participant PG as PostgreSQL
+
+    User->>API: question (cookie or Bearer token)
+    API->>API: verify token → user, groups, workspace
+    API->>Cache: nearest cached question (distance < 0.15, same workspace, groups covered)
+    alt hit
+        Cache-->>API: answer
+    else miss
+        API->>LLM: HyDE hypothetical answer
+        API->>Qdrant: dense + sparse prefetch, RRF, filter (workspace, groups, is_active)
+        API->>Rerank: score candidates
+        alt reranking failed or top score < -3.0
+            API-->>User: "not enough confident context" (no LLM call)
+        else
+            API->>LLM: grounded prompt with untrusted_content blocks (async)
+            API->>API: drop invalid citations; refuse if none valid
+            API->>Cache: store (1 h TTL, groups, workspace)
+        end
     end
-    
-    A --> B
-    B --> D & E & F
-    B --> G
-    F --> C
-    C --> D & E
+    API->>PG: audit_logs (PII-redacted question and answer)
+    API-->>User: answer, citations, retrieved chunks
 ```
 
-No code changes required — only Helm chart configuration and `PersistentVolumeClaim` definitions.
+An LLM outage returns 503 and nothing is cached.
 
 ---
 
-## 10. Design Decision Log
+## 6. Data model
 
-| # | Decision | Choice | Alternative Considered | Why Rejected |
-|:---|:---|:---|:---|:---|
-| 1 | Embedding model | BGE-M3 (unified dense+sparse) | OpenAI `text-embedding-3-small` + `rank-bm25` | Paid API; two separate indexes; BM25 is in-memory only |
-| 2 | LLM | Llama 3.1 8B via Ollama | GPT-4o-mini (OpenAI API) | Paid; data leaves network; vendor lock-in |
-| 3 | Vector DB | Qdrant | Pinecone, Chroma, Weaviate | Pinecone is paid; Chroma lacks hybrid search; Weaviate has higher resource overhead |
-| 4 | Reranker | BGE-Reranker-v2-m3 | Cohere Rerank API | Paid API; adds external dependency |
-| 5 | Search strategy | Qdrant native hybrid (RRF) | Separate BM25 + vector merge | `rank-bm25` is in-memory, non-persistent, single-process bottleneck |
-| 6 | ACL enforcement | DB-level payload filter | Post-retrieval application filter | Post-retrieval leaks restricted chunks into LLM context window |
-| 7 | PII handling | Presidio pre-embedding | No redaction / post-hoc | Compliance risk; once embedded, PII is irrecoverable |
-| 8 | Task queue | Celery + Redis | Direct synchronous processing | OCR blocks the API thread; unacceptable for concurrent users |
-| 9 | Caching | RedisVL semantic cache | No cache / exact-match cache | Exact-match misses semantically identical queries |
-| 10 | Deployment (current) | Docker Compose | Kubernetes | Over-engineering for development phase; K8s is roadmap |
-| 11 | Object storage | MinIO | Local filesystem | Filesystem doesn't version; no S3 API compatibility; not portable |
-| 12 | Observability | Langfuse + Prometheus/Grafana | Basic Python logging | Logs can't trace LLM prompt chains or visualize system health |
+PostgreSQL (Alembic revisions `0001_initial_schema`, `0002_workspaces_and_admin_events`):
+
+| Table | Key columns |
+|:---|:---|
+| `workspaces` | `id`, `slug` (unique), `name` |
+| `users` | `username`, `hashed_password`, `groups` (JSON), `workspace_id` |
+| `documents` | `filename`, `source_type`, `filepath`, `version`, `is_active`, `workspace_id` |
+| `document_chunks` | `document_id`, `chunk_index`, `text_content` (redacted), `allowed_groups` |
+| `audit_logs` | `user_id`, `workspace_id`, redacted `query` / `response`, `retrieved_chunks`, `timestamp` |
+| `failed_ingestions` | `filepath`, `source_type`, `allowed_groups`, `error_message`, `retry_count`, `status`, `workspace_id` |
+| `admin_events` | `workspace_id`, `actor`, `action`, `target`, `details` (JSON), `timestamp` |
+
+Qdrant collection `ask_the_company`: default 1024-dim cosine vector (dense), sparse vector
+`text-sparse`; payload `text`, `filename`, `source_type`, `allowed_groups`, `workspace_id`,
+`is_active`, `document_id`, `chunk_id`.
 
 ---
 
-> **This document serves as the single source of truth for the AskTheCompany architecture. All ADRs in `/docs/adr/` expand on individual decisions listed in Section 10.**
+## 7. API surface
+
+| Method & path | Who | Purpose |
+|:---|:---|:---|
+| `POST /auth/token` | anyone (local mode) | password login, sets HttpOnly cookie |
+| `POST /auth/oidc/session` | anyone (OIDC mode) | exchange a verified IdP access token for the cookie |
+| `POST /auth/register` | admin (anyone in `APP_ENV=dev`) | create a local user in the admin's workspace |
+| `POST /auth/logout`, `GET /auth/me` | signed in | end session / current user and workspace |
+| `PUT /admin/users/{username}/groups` | admin | change a user's groups (same workspace) |
+| `POST /ingest/file` | admin, ingestor | upload a document with its ACL groups |
+| `POST /ingest` | admin, ingestor | ingest the bundled seed corpus |
+| `POST /query` | signed in | ask a question |
+| `GET /admin/logs`, `GET /admin/events` | admin | query audit log, admin event trail |
+| `GET /admin/dlq`, `POST /admin/dlq/{id}/retry` | admin | dead letter queue |
+| `GET /health/live`, `GET /health/ready`, `GET /health` | anyone | liveness, readiness (Postgres, Qdrant, Redis, LLM) |
+| `GET /metrics` | Prometheus | request metrics |
+
+---
+
+## 8. Security
+
+| Control | Where |
+|:---|:---|
+| ACL + workspace + `is_active` filter on every vector search | `src/retrieval/search.py` (`build_acl_filter`) |
+| Workspace scoping of cache, dedup, versions and admin views | `search.py`, `ingestion/pipeline.py`, `main.py` |
+| PII redaction before embedding and in audit logs; fail closed | `ingestion/parsers.py`, `main.py` |
+| Upload validation: extension allowlist, size cap, sanitised filename, known groups only | `main.py` |
+| No default secrets: startup refuses missing or known-insecure values | `config.py` (`validate_runtime_secrets`) |
+| HttpOnly session cookie, CSRF header for cookie-authenticated writes, CORS allowlist | `main.py` |
+| OIDC: JWKS signature, issuer, audience, expiry; group claim and group allowlists; email-domain allowlist | `src/auth/oidc.py` |
+| Rate limits on login, register, SSO session and query | `main.py` (slowapi) |
+| Prompt-injection isolation and citation validation | `src/retrieval/llm.py` |
+| Supply chain: locked dependencies, pip-audit, npm audit, bandit, pinned images | CI, `requirements.lock`, compose |
+
+---
+
+## 9. Observability
+
+- **Logs:** structlog JSON to stdout from the API and workers.
+- **Metrics:** `prometheus-fastapi-instrumentator` exposes `/metrics`; Prometheus scrapes
+  `api:8000`. Grafana is deployed without provisioned dashboards.
+- **Traces:** Langfuse SDK 5 (`src/observability.py`) records spans for search and generations for
+  every LLM call (model, prompt, output). Enabled only when `LANGFUSE_PUBLIC_KEY` and
+  `LANGFUSE_SECRET_KEY` are set; the API reaches the server at `LANGFUSE_INTERNAL_HOST`
+  (default `http://langfuse-web:3000`). Questions are traced before audit-log redaction, so
+  restrict access to the Langfuse project accordingly.
+- **Health:** `/health/ready` reports each dependency; compose health checks gate start order.
+
+---
+
+## 10. Configuration
+
+Every setting is an environment variable read in `config.py`; `.env.example` lists them all with
+placeholders. Groups that matter most:
+
+| Group | Variables |
+|:---|:---|
+| Secrets (required) | `JWT_SECRET`, `POSTGRES_PASSWORD`, `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`, `BOOTSTRAP_ADMIN_USER` / `BOOTSTRAP_ADMIN_PASSWORD`, Langfuse and Keycloak secrets |
+| Auth | `AUTH_MODE`, `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_AUDIENCE`, `OIDC_GROUP_CLAIMS`, `OIDC_ALLOWED_GROUPS`, `OIDC_ALLOWED_EMAIL_DOMAINS`, `COOKIE_SECURE`, `CORS_ORIGINS` |
+| Tenancy and audit | `DEFAULT_WORKSPACE`, `ALLOWED_ACL_GROUPS`, `AUDIT_RETENTION_DAYS` |
+| Inference | `INFERENCE_BACKEND`, `MODEL_NAME`, `OLLAMA_HOST`, `VLLM_API_URL`, `VLLM_API_KEY` |
+| Ingestion | `MAX_UPLOAD_SIZE_MB`, `EMBEDDING_BATCH_SIZE` |
+| Frontend build | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_AUTH_MODE`, `NEXT_PUBLIC_OIDC_ISSUER_URL`, `NEXT_PUBLIC_OIDC_CLIENT_ID` |
