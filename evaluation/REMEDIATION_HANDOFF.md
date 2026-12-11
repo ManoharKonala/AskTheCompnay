@@ -154,8 +154,8 @@
 
 ---
 
-### Phase E (Out of Scope — Stop After Phase D)
-Do **not** implement these without explicit user approval:
+### Phase E (approved by the owner and done; see §7)
+Originally out of scope until approved:
 - `F-020`: Split embedding/reranking into separate inference service + async `httpx` LLM client.
 - `F-028`: Audit-log PII redaction, multi-tenancy, retention policies, document upload audit logs.
 - `F-029`: Real OIDC Authorization Code + PKCE browser flow in Next.js.
@@ -201,6 +201,49 @@ UNVERIFIED (need services):
   to check ACLs and PII redaction, corrupt a file to check the DLQ and `/admin/dlq/{id}/retry`, and send a
   forged OIDC token, which must get `401`.
 
-New issue found, not fixed: `requirements.lock` pins `langfuse==5.3.0`, which has no `langfuse.decorators`
-module, so `src/retrieval/llm.py` always uses its no-op tracing fallback. Tracing has been off all along.
-Moving to the Langfuse v3+ API (`from langfuse import observe, get_client`) should be its own finding.
+Found here and fixed in Phase E as F-033: `requirements.lock` pinned `langfuse==5.3.0`, which has no
+`langfuse.decorators` module, so tracing had silently been off.
+
+---
+
+## 7. Status at handoff (Phase E complete)
+
+Branch `remediation/phase-e`. Owner decisions: one `default` workspace for existing data (F-028),
+audit-log retention 90 days via `AUDIT_RETENTION_DAYS` (`0` disables deletion), and moving to the
+Langfuse v4 server with SDK 5.
+
+| Finding | Commits | What changed |
+|---|---|---|
+| F-033 | `2faa6eb` `181f9e1` `0539a2c` | Tracing on Langfuse SDK 5; compose runs Langfuse 4.95 web + worker, ClickHouse and its own Postgres; lock clears the filelock and unstructured advisories |
+| F-028 | `5511ba8` | Workspaces (migration 0002), PII-redacted audit logs, `admin_events` + `GET /admin/events`, daily retention job in `celery-beat` |
+| F-020 | `4561b10` | One BGE-M3 per process, dead `get_pipeline()` removed, httpx with an async path for `/query` |
+| F-029 | `5ad723d` `4fbe2d0` | OIDC group claim/group/email-domain allowlists, `POST /auth/oidc/session`, Next.js Authorization Code + PKCE login |
+| F-031 | `0ea8c8a` | README, `docs/design_doc.md`, `docs/architecture_tech_stack.md` rewritten from the code; missing features only under Roadmap |
+
+Verified locally (Windows, run pytest from PowerShell; Git Bash hangs on python-magic):
+- `pytest tests`: all pass (new: `test_tenancy_audit.py`, `test_observability.py`, `test_inference.py`, `test_oidc.py`).
+- `ruff check .`, `mypy`, `bandit -r src/ config.py`: clean, no suppressions.
+- `pip-audit -r requirements.lock --no-deps --disable-pip`: no known vulnerabilities (torch `+cpu` cannot be audited).
+- Frontend: `npm run lint`, `npm test` (PKCE helpers, RFC 7636 vector), `npx tsc --noEmit`, `npm run build`.
+- Browser (`next dev` with SSO env): the SSO button redirects to the IdP with `code_challenge_method=S256`,
+  state and callback URL; a forged callback with the wrong state is rejected before any token exchange.
+- `docker compose config` validates; the API's Langfuse address resolves to `http://langfuse-web:3000`.
+
+UNVERIFIED (need Docker / live services):
+- Langfuse v4 stack: `docker compose up -d langfuse-web langfuse-worker`, open http://localhost:3002, create a
+  project and keys, set `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`, restart `api`, ask a question and check
+  the trace shows `search`, `generate_hyde`, `agenerate_answer` and generations with the model name.
+- Migration 0002 on a real PostgreSQL database with data (verified on SQLite only):
+  `docker compose up -d postgres api` and check `SELECT workspace_id, count(*) FROM users GROUP BY 1`.
+- SSO end to end with Keycloak: create a public client `askthecompany-app` with PKCE (S256) and redirect URI
+  `http://localhost:3000/login/callback`, add a `groups` mapper, set `AUTH_MODE=oidc` and rebuild `frontend`,
+  then sign in and check `/auth/me`. The API still reads JWKS from Keycloak's
+  `/protocol/openid-connect/certs` path; other IdPs need that path made configurable.
+- Retention job in `celery-beat`: `docker compose exec celery-worker celery -A src.celery_app call purge_expired_audit_logs`.
+- Async LLM path against real Ollama: `POST /query` as admin after `POST /ingest`.
+
+Left for the owner:
+- `sentient_foundation_pitch_deck.md` is a grant pitch and was not rewritten; line 35 still says
+  "Kubernetes-native", which the code does not support.
+- `src/check.txt` (owner note): check present retrieval, embedding and generation quality. The live
+  `python tests/evaluation.py` run above is the starting point.

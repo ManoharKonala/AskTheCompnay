@@ -1,261 +1,246 @@
-# Final Design Doc: AskTheCompany — Enterprise RAG over Multimodal Dirty Data
-**Problem Code:** E3  
-**Segment:** LLM Systems & Applied GenAI  
-**Author:** Manohar Konala  
-**Target Roles:** LLM Engineer, AI Product Engineer, GenAI Infrastructure Engineer  
+# Design Doc: AskTheCompany — Enterprise RAG over Dirty, Permissioned Data
+**Problem Code:** E3
+**Segment:** LLM Systems & Applied GenAI
+**Author:** Manohar Konala
 
-> **🔓 100% Open-Source Stack — Zero Vendor Lock-In.**  
-> Every component in this architecture is open source and free to self-host.  
-> No paid APIs. No cloud lock-in. Full on-premise deployment capability.
-
----
-
-## 1. Project Goal & Business Value
-"AskTheCompany" is an enterprise-grade Retrieval-Augmented Generation (RAG) platform designed to search across heterogeneous, unstructured, and permissioned data sources (Confluence markdown, scanned PDFs, Slack JSON threads, and Excel sheets). It resolves the three primary failures of off-the-shelf RAG:
-1. **Multimodal/Tabular Data:** Extracting and parsing tables and OCR text accurately.
-2. **Knowledge Drift & Duplication:** Deduplicating files containing minor differences via MinHash/LSH.
-3. **Security & Privacy:** Restricting search results dynamically using document Access Control Lists (ACLs) and redacting PII before it reaches the LLM.
+This document describes the system **as built**. Anything planned but not implemented is listed in
+[§7 Roadmap](#7-roadmap) and nowhere else. Component versions and ports are in
+[architecture_tech_stack.md](architecture_tech_stack.md).
 
 ---
 
-## 2. High-Level Architecture & Data Flow
+## 1. Goal
+
+AskTheCompany answers questions over heterogeneous company documents (Markdown/Confluence exports,
+PDFs including scans, Slack JSON exports, CSV and Excel sheets) without ever showing a user content
+they are not entitled to. It targets three failures of off-the-shelf RAG:
+
+1. **Messy data:** tables, scanned pages and chat threads that naive splitting destroys.
+2. **Duplication and drift:** the same content uploaded repeatedly, or re-uploaded as a new version.
+3. **Security and privacy:** document permissions ignored at retrieval time, and personal data sent
+   to models and logs.
+
+Everything is open source and self-hosted; no document, question or answer leaves the deployment.
+
+---
+
+## 2. Data flow
 
 ```mermaid
 graph TD
-    A[Data Sources: PDF, Slack, Excel, MD] --> B[FastAPI Ingestion Endpoint]
-    B --> C[Celery + Redis Task Queue]
-    
-    %% --- Ingestion Workers ---
-    C --> D{Data Type Router}
-    D -->|Images/Scans| E[PaddleOCR / Tesseract]
-    D -->|Tables/Excel| F[LlamaParse / Unstructured.io]
-    D -->|Slack/Text| G[Direct Text Extraction]
-    
-    E & F & G --> H[Microsoft Presidio PII Redaction]
-    H --> I[Chunking Engine: Recursive + Table-Aware]
-    I --> J[MinHash Near-Duplicate Filter]
-    
-    %% --- Embedding & Storage ---
-    J --> K[BGE-M3 Embedding: Dense + Sparse Vectors]
-    K --> L[Qdrant: Unified Hybrid Index + ACL Payload]
-    J --> M[(PostgreSQL: ACLs, Users, Doc Versions)]
-    J --> N[MinIO: Raw File Object Storage]
-    
-    %% --- Query Path ---
-    O[User Query + JWT Token] --> P[FastAPI Query Gateway]
-    P --> Q[Auth Middleware: JWT + PG Role Lookup]
-    Q --> R{RedisVL Semantic Cache}
-    R -->|Cache Hit| S[Return Cached Response]
-    R -->|Cache Miss| T[Query Rewriter: HyDE via LLM]
-    
-    T --> U[Qdrant Hybrid Search: Dense + Sparse + ACL Filter]
-    U --> V[BGE-Reranker-v2-m3: Cross-Encoder Rerank]
-    V --> W[Guardrails Engine: Citation Validator + Confidence Gate]
-    W --> X[Llama-3.1 via Ollama: Synthesis + Citations]
-    X --> Y[Streamlit UI + Inline Source Citations]
-    
-    %% --- Observability ---
-    X -.- Z[Langfuse: LLM Tracing & Eval]
-    L & P & C -.- AA[Prometheus + Grafana: System Metrics]
-    
-    %% --- Cache Invalidation ---
-    M -.->|Doc Update Event| R
+    A["POST /ingest/file (admin or ingestor)"] --> B["MinIO documents/<uuid>_<file>"]
+    A --> C["Celery ingest_file_task (workspace, groups)"]
+    C --> D{"Parser by extension"}
+    D -->|.md| E["Split on Markdown headings"]
+    D -->|.json| F["Slack: group messages into threads (gap < 10 min)"]
+    D -->|.csv / .xlsx| G["Unstructured partition + chunk_by_title"]
+    D -->|.pdf| H["Unstructured hi_res (layout + Tesseract OCR) + chunk_by_title"]
+    E & F & G & H --> I["Presidio PII redaction (fail closed)"]
+    I --> J["MinHash LSH (threshold 0.9, 128 perms) within the workspace"]
+    J --> K["BGE-M3 dense + sparse"]
+    K --> L["Qdrant upsert: allowed_groups, workspace_id, is_active, document_id"]
+    J --> M[("PostgreSQL: documents (versioned), document_chunks")]
+    C -.->|3 retries exhausted| N[("failed_ingestions (DLQ)")]
+
+    Q["POST /query"] --> R{"Semantic cache: same workspace, groups covered, distance < 0.15"}
+    R -->|hit| S["Answer + audit log"]
+    R -->|miss| T["HyDE: LLM writes a hypothetical answer"]
+    T --> U["Qdrant: dense + sparse prefetch, RRF, ACL + workspace + is_active filter"]
+    U --> V["BGE-Reranker-v2-m3"]
+    V --> W["Confidence gate"]
+    W --> X["Ollama / vLLM (async)"]
+    X --> Y["Citation validator"]
+    Y --> Z["Answer + cache write + redacted audit log"]
 ```
 
 ---
 
-## 3. Tech Stack — 100% Open Source & Free
+## 3. Components
 
-Every single component below can be self-hosted at zero cost. This is a deliberate architectural choice: the system can be deployed entirely on-premise behind a corporate firewall with no data ever leaving the network.
-
-| Component | Choice | License | Justification |
-| :--- | :--- | :--- | :--- |
-| **Embedding Model** | `BGE-M3` (BAAI) | MIT | Produces **both** dense (1024-dim) and sparse (SPLADE-like) vectors in a single forward pass. Eliminates the need for a separate BM25 engine. Multilingual. |
-| **LLM (Synthesis)** | `Llama-3.1-8B-Instruct` via `Ollama` | Llama 3.1 Community | Runs 100% locally. Excellent instruction-following and citation compliance. Zero API cost. |
-| **Vector DB** | `Qdrant` | Apache 2.0 | Native hybrid dense+sparse search in a single query. Built-in payload filtering for ACLs. Disk-persistent. |
-| **Metadata DB** | `PostgreSQL` | PostgreSQL License | Rock-solid relational store for User-Role ACL mappings, document version tracking, and audit logs. |
-| **Object Storage** | `MinIO` | AGPLv3 | S3-compatible local object storage for raw source files (PDFs, Excel, Slack JSON). |
-| **Parsing & OCR** | `PaddleOCR` / `Tesseract` | Apache 2.0 / Apache 2.0 | PaddleOCR for high-accuracy layout-aware OCR; Tesseract as a lightweight fallback. |
-| **Table Parsing** | `LlamaParse` (free tier) or `Unstructured.io` | Freemium / Apache 2.0 | LlamaParse free tier (1000 pages/day) for prototyping; Unstructured.io as a fully open-source fallback for production. |
-| **Task Queue** | `Celery` + `Redis` | BSD / BSD | Decouples heavy OCR/embedding tasks from the synchronous query path. |
-| **PII Redaction** | `Microsoft Presidio` | MIT | Detects & masks 30+ PII entity types (SSN, credit cards, emails, names) before data reaches the embedding model or LLM. |
-| **Re-ranking** | `BGE-Reranker-v2-m3` (BAAI) | MIT | Open-source cross-encoder. Runs locally on CPU. Dramatically improves retrieval precision on the top-k chunks. |
-| **Semantic Cache** | `RedisVL` | MIT | Caches semantically similar queries. Cuts repeated query latency from ~5s to ~50ms. |
-| **Orchestration** | `LlamaIndex` | MIT | Mature framework for index structures, query routing, and multi-document retrieval. |
-| **API Gateway** | `FastAPI` | MIT | High-performance async Python API with automatic OpenAPI docs. |
-| **Observability** | `Langfuse` (self-hosted) | MIT | Full LLM tracing: prompt → retrieval → rerank → synthesis. Per-request cost & latency tracking. |
-| **System Metrics** | `Prometheus` + `Grafana` | Apache 2.0 | Dashboards for queue depth, Qdrant memory, API latency, and worker health. |
-| **UI** | `Streamlit` | Apache 2.0 | Rapid development of a multi-tab interface: Search, Source Lineage, Admin Dashboard. |
-| **Containerisation** | `Docker` + `Docker Compose` | Apache 2.0 | Single-command deployment. Kubernetes-ready architecture for future horizontal scaling. |
-| **Evaluation** | `RAGAS` | Apache 2.0 | Automated metrics: Faithfulness, Context Recall, Context Precision, Answer Relevancy. |
-
----
-
-## 4. Key Design Decisions
-
-### A. Embedding Strategy: BGE-M3 Unified Dense + Sparse
-
-**Context:** Most RAG tutorials use a dense-only embedding model (e.g., OpenAI `text-embedding-ada-002`) and bolt on a separate BM25 index for keyword search. This creates two indexes to maintain, two query paths to merge, and a fragile fusion step.
-
-**Decision:** Use **BGE-M3**, which produces both dense and sparse (lexical-weighted) vectors in a **single** forward pass. Both vector types are stored in Qdrant, and hybrid retrieval is performed as a single query using Qdrant's native multi-vector support with Reciprocal Rank Fusion (RRF).
-
-**Consequences:**
-- ✅ Eliminates the in-memory `rank-bm25` library entirely (no scalability bottleneck).
-- ✅ Single source of truth for all search vectors.
-- ✅ Sparse vectors capture exact keywords (employee IDs, project codes) that dense embeddings miss.
-- ⚠️ BGE-M3 requires ~2GB RAM for inference. Acceptable for a production server.
-
----
-
-### B. Chunking Strategy: Recursive + Table-Aware
-
-**Context:** Chunking is where most RAG systems silently fail. A bad chunking strategy produces fragments that lose context, split tables mid-row, or create overlapping noise.
-
-**Decision:** A two-track chunking strategy:
-
-| Data Type | Strategy | Chunk Size | Overlap |
-| :--- | :--- | :--- | :--- |
-| **Prose text** (Confluence, Slack) | `RecursiveCharacterTextSplitter` from LlamaIndex | 512 tokens | 64 tokens (12.5%) |
-| **Tables** (Excel, PDF tables) | Treat each table as a **single chunk**, regardless of token count. Serialize as Markdown. | Variable (full table) | None |
-| **Mixed documents** (PDF with text + tables) | LlamaParse extracts tables separately; remaining prose is chunked recursively. | 512 / Variable | 64 / None |
-
-**Why 512 tokens?** It is the sweet spot for BGE-M3's embedding quality. Larger chunks dilute relevance; smaller chunks lose context. The 12.5% overlap ensures sentences spanning chunk boundaries are not lost.
-
-**Why tables as single chunks?** A table split across two chunks is useless — the header is in chunk A, the data rows in chunk B. Keeping the full table (with its Markdown header row) preserves structural integrity for the LLM.
-
----
-
-### C. Guardrails Engine: Citation Validator + Confidence Gate
-
-**Context:** LLMs hallucinate. Even with perfect retrieval, the synthesis step can fabricate information or cite non-existent sources. In an enterprise setting, a wrong answer about a company policy is worse than no answer.
-
-**Decision:** A two-layer guardrail between the Reranker output and the LLM response:
-
-1. **Confidence Gate (Pre-Synthesis):**
-   - After reranking, check the top chunk's cross-encoder score.
-   - If `max_rerank_score < 0.25`, **do not synthesize**. Return: *"I don't have enough information in the knowledge base to answer this question confidently. Please refine your query or contact [department]."*
-   - This prevents the LLM from being forced to "answer" from irrelevant context.
-
-2. **Citation Validator (Post-Synthesis):**
-   - The LLM is prompted to produce inline citations: `[Source 1]`, `[Source 2]`.
-   - A post-processing script validates that every `[Source N]` tag maps to an actual retrieved chunk.
-   - Any citation that doesn't map to a real chunk is stripped, and if >50% of citations are invalid, the response is flagged for human review.
-
-**Consequences:**
-- ✅ Dramatically reduces hallucination risk.
-- ✅ Builds user trust — every claim is traceable to a source document.
-- ⚠️ Increases refusal rate (~5-10% of queries). Acceptable trade-off for enterprise reliability.
-
----
-
-### D. LLM Resilience: Ollama Primary + Circuit Breaker
-
-**Context:** Depending on a single LLM provider (especially a remote API) is a single point of failure. OpenAI/Cohere outages happen.
-
-**Decision:** Use **Ollama** to run **Llama-3.1-8B-Instruct** locally as the primary LLM. Since the model runs on-premise, there is no external API dependency. However, for scenarios where a larger model is needed (complex multi-hop reasoning), implement a simple circuit-breaker pattern:
-
-```
-Primary:  Ollama (Llama-3.1-8B)  — local, free, always available
-Fallback: Ollama (Llama-3.1-70B) — local, if GPU available
-Optional: OpenAI GPT-4o-mini      — remote, if user opts in (not default)
-```
-
-The circuit breaker monitors consecutive LLM failures (timeouts, OOM). After 3 failures, it switches to the next model in the chain and alerts via Langfuse.
-
----
-
-### E. Access Control Lists (ACL) — DB-Level Enforcement
-
-**Decision:** ACL filtering is enforced at the **database level**, not post-retrieval.
-
-* **PostgreSQL** stores user-role mappings: `user_id → [HR, Finance, Engineering]`.
-* Each chunk in Qdrant carries a payload: `{"allowed_groups": ["HR", "Finance"]}`.
-* At query time, the FastAPI middleware reads the user's groups from PostgreSQL and injects them as a `must` filter into the Qdrant query. Chunks the user isn't authorized to see **never enter the retrieval results**, so the LLM never sees them.
-
-**Why not post-retrieval filtering?** Because even if you filter chunks *after* retrieval but *before* showing the user, the LLM has already "seen" the restricted content in its context window. It could leak information in its synthesis. DB-level filtering is the only correct approach.
-
----
-
-### F. Semantic Cache Invalidation Strategy
-
-**Decision:** Cache entries are tied to source document IDs. When a document is re-ingested (updated):
-
-1. The ingestion worker computes the document's `source_id` hash.
-2. It queries RedisVL for all cache entries whose `retrieved_chunk_ids` reference chunks from that `source_id`.
-3. Those cache entries are **evicted**.
-4. The next query on that topic gets a fresh retrieval + synthesis.
-
-This ensures that updating the "Employee Handbook v3.2" immediately invalidates all cached answers derived from the old version.
-
----
-
-### G. Data Versioning & Document Lifecycle
-
-**Decision:** Documents follow a **tombstone + version** model:
-
-* **Raw files** are stored in MinIO with a path: `/{source_type}/{doc_id}/v{N}/{filename}`.
-* When a new version is ingested, the old version's chunks in Qdrant are **soft-deleted** (a `is_active: false` payload flag) rather than hard-deleted. This preserves audit history.
-* ACL filters automatically include `is_active: true` in every query, so stale chunks are never retrieved.
-* An admin can query historical versions explicitly via an API flag for compliance/audit purposes.
-
----
-
-### H. Deployment Strategy: Docker-Compose Now, Kubernetes Later
-
-**Current Phase (Development & Staging):**
-All services run via a single `docker-compose.yml`:
-- `qdrant`, `postgres`, `redis`, `minio` — infrastructure
-- `fastapi-gateway` — query + ingestion API
-- `celery-worker` — async ingestion workers
-- `ollama` — local LLM server
-- `streamlit` — frontend UI
-- `langfuse`, `prometheus`, `grafana` — observability
-
-**Future Scale Phase (Production):**
-The architecture is already decoupled by design. Migrating to Kubernetes requires only:
-- Helm charts per service (no code changes).
-- Horizontal Pod Autoscaler on `celery-worker` (scale by queue depth).
-- Persistent Volume Claims for Qdrant and PostgreSQL.
-
----
-
-## 5. Verification & Evaluation Plan
-
-### Automated Evaluation (RAGAS)
-* **Test Dataset:** 100 curated Q&A pairs:
-  - 50 factual single-hop questions
-  - 20 table-lookup questions (testing table chunking integrity)
-  - 20 multi-hop reasoning across multiple documents
-  - 10 ACL-restricted questions (must return "access denied" or empty results for unauthorized users)
-* **Metrics:**
-  - **Context Recall ≥ 0.85** — Are we retrieving the right chunks?
-  - **Context Precision ≥ 0.80** — Are retrieved chunks relevant (not noisy)?
-  - **Faithfulness ≥ 0.90** — Is the LLM answer grounded strictly in retrieved context?
-  - **Answer Relevancy ≥ 0.85** — Does the synthesis directly answer the question?
-  - **Citation Precision ≥ 0.95** — Custom metric: % of inline citations mapping to real chunks.
-
-### System / Load Testing
-* Celery handles 50+ concurrent PDF uploads without degrading query API latency.
-* Query P95 latency < 5 seconds (cold cache), < 200ms (warm cache).
-* Guardrails correctly refuse synthesis when reranker confidence < 0.25.
-* ACL filter correctly blocks HR-only documents from a Marketing-role user.
-
-### Security Testing
-* Presidio correctly redacts PII entities in test documents before embedding.
-* No restricted chunk IDs appear in Langfuse traces for unauthorized queries.
-
----
-
-## 6. Project Differentiators (Why This Stands Out)
-
-| Differentiator | What It Signals to a Recruiter |
+| Concern | Implementation |
 | :--- | :--- |
-| **100% open-source stack** | Cost-awareness, no vendor lock-in, deployable behind firewalls |
-| **Unified hybrid search (BGE-M3 + Qdrant)** | Deep understanding of embedding models vs. naive BM25 bolting |
-| **DB-level ACL enforcement** | Security-first thinking, not an afterthought |
-| **PII redaction before LLM** | GDPR/HIPAA awareness, data governance maturity |
-| **Guardrails with confidence gating** | Production mindset — knowing when NOT to answer is harder than answering |
-| **Async ingestion with Celery** | Systems design — decoupled pipelines, not a monolith |
-| **Semantic caching with invalidation** | Performance engineering + cache coherence, not just "add Redis" |
-| **Full observability (Langfuse + Prometheus)** | Operational maturity — can debug a bad answer end-to-end in production |
-| **Document versioning with tombstones** | Data lifecycle awareness, not just "ingest and forget" |
+| API | FastAPI (`src/main.py`), rate limited with slowapi (query 30/min, login 10/min, register 5/min) |
+| Workers | Celery + Redis broker; `celery-beat` for scheduled jobs |
+| Parsing | `unstructured` (PDF hi_res with Tesseract, CSV/XLSX); own Markdown and Slack parsers |
+| PII | Microsoft Presidio with spaCy: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN` |
+| Deduplication | `datasketch` MinHash LSH, stored in Redis |
+| Embeddings | BGE-M3 via FlagEmbedding: 1024-dim dense + lexical (sparse) weights in one pass |
+| Vector store | Qdrant collection `ask_the_company`: default 1024-dim cosine vector + sparse `text-sparse`; payload index on `workspace_id` |
+| Reranker | BGE-Reranker-v2-m3 (cross-encoder, CPU) |
+| LLM | Ollama (default `llama3.1:8b`) or vLLM's OpenAI-compatible API, chosen by `INFERENCE_BACKEND` |
+| Metadata | PostgreSQL via SQLAlchemy 2, schema managed by Alembic (applied on API start) |
+| Objects | MinIO (S3-compatible) for uploaded originals |
+| Cache | RedisVL vector index over question embeddings, 1-hour TTL |
+| UIs | Next.js 16 app (`frontend/`), Streamlit console (`src/app.py`) |
+| Observability | structlog JSON logs, Prometheus metrics, Langfuse v4 traces (SDK 5), optional |
+| Evaluation | `tests/evaluation.py`: RAGAS metrics + ACL-leak checks against a live stack |
+
+---
+
+## 4. Key design decisions
+
+### A. One model for dense and sparse retrieval (BGE-M3)
+
+**Decision:** BGE-M3 produces dense and lexical vectors in a single forward pass. Both go into
+Qdrant, and a query prefetches from each (twice the requested limit) and fuses them with Reciprocal
+Rank Fusion in one Qdrant call.
+
+- No separate BM25 index to keep in sync; sparse weights catch exact identifiers that dense
+  embeddings blur.
+- The model (~2.3 GB) is loaded once per process (`get_embedding_model()`), shared by every pipeline
+  and the search service.
+
+### B. Chunking by structure, not by fixed size
+
+| Source | Strategy |
+| :--- | :--- |
+| Markdown / Confluence | One chunk per heading section |
+| Slack export | Messages sorted by timestamp; a gap of 10 minutes or more starts a new thread; one chunk per thread |
+| CSV / Excel | `unstructured` partition, grouped with `chunk_by_title` so tables stay with their headers |
+| PDF | `unstructured` `hi_res` (layout detection, Tesseract OCR for scans), then `chunk_by_title` |
+
+Structure-aware chunks keep a table or a thread intact instead of cutting it at an arbitrary token
+count. Very long sections are not split further today.
+
+### C. Access control at retrieval time
+
+- Each chunk's Qdrant payload holds `allowed_groups`, `workspace_id` and `is_active`.
+- The caller's groups come from their verified token: local logins embed the groups stored for the
+  user in PostgreSQL at login; OIDC logins map them from the IdP token (§4.F).
+- Every search adds `must` conditions: `workspace_id` equals the caller's workspace,
+  `allowed_groups` contains any of the caller's groups (plus `Public`), and `is_active` is true.
+- Unauthorised chunks therefore never reach the reranker or the LLM's context window. Filtering
+  after retrieval would already have exposed them to the model.
+- Upload ACLs come only from the `allowed_groups` form field, validated against
+  `ALLOWED_ACL_GROUPS`; groups written inside a document are ignored.
+
+### D. Grounding guardrails
+
+1. **Confidence gate (before generation).** If reranking failed, or the top chunk's raw
+   cross-encoder score is below −3.0, the system answers "I don't have enough confident context…"
+   without calling the LLM. With no chunks at all it says no authorised information was found.
+2. **Prompt isolation.** Retrieved text is wrapped in `<untrusted_content>` blocks and the system
+   prompt forbids following instructions found inside them.
+3. **Citation validator (after generation).** The model must cite `[Source: filename]`. Citations
+   of files that were not retrieved are removed; if no valid citation remains, the answer is
+   replaced by a refusal.
+
+### E. Inference and failure handling
+
+- `INFERENCE_BACKEND=ollama|vllm` selects the backend; both are called over HTTP with httpx.
+- `/query` awaits an async client, so a slow generation does not hold a server thread; HyDE runs in
+  the search threadpool with a pooled blocking client.
+- Any backend failure raises `LLMServiceError`; `/query` returns **503** and caches nothing. There
+  is no automatic failover to another model (see Roadmap).
+
+### F. Identity
+
+- `AUTH_MODE=local`: bcrypt password hashes in PostgreSQL, HS256 JWTs (`JWT_SECRET`) in an
+  HttpOnly cookie; cookie-authenticated writes need a CSRF header. Self-registration is admin-only
+  outside `APP_ENV=dev`.
+- `AUTH_MODE=oidc`: the Next.js app runs Authorization Code + PKCE (S256) against the IdP's
+  discovery document, then posts the access token to `/auth/oidc/session`. The API verifies
+  signature (JWKS), issuer, audience and expiry and sets the same HttpOnly cookie.
+- OIDC groups are read only from `OIDC_GROUP_CLAIMS` (default `groups`) and kept only if listed in
+  `OIDC_ALLOWED_GROUPS`; `OIDC_ALLOWED_EMAIL_DOMAINS` can require a verified email in given domains.
+
+### G. Workspaces (tenancy)
+
+- A `workspaces` table; users, documents, audit logs, failed ingestions and admin events carry a
+  `workspace_id`. Existing data was moved into the `default` workspace by migration 0002.
+- Tokens carry the workspace slug (`ws`); OIDC users land in `DEFAULT_WORKSPACE`.
+- Isolation points: the Qdrant filter, semantic cache entries (tagged and checked), MinHash keys
+  (prefixed `ws<id>|`), document version numbering, and every admin endpoint.
+
+### H. Semantic cache
+
+- Key: the BGE-M3 dense vector of the question. A hit needs cosine distance < 0.15, the same
+  workspace, and a cached answer whose source groups are all within the caller's groups.
+- Entries expire after one hour.
+- **Invalidation:** when a new version of any document is ingested, every `cache:*` entry is
+  deleted. This is coarse but never serves an answer built from a superseded version.
+
+### I. Document versions
+
+- Re-uploading the same file name and source type in a workspace creates version N+1 in
+  `documents`. The previous version's Qdrant points are marked `is_active: false` (kept, not
+  deleted) and its MinHash keys are evicted, so the new version is not rejected as a duplicate.
+- Qdrant writes and the PostgreSQL commit are compensated: if the commit fails, the new points are
+  deleted again.
+- Originals are stored in MinIO as `documents/<uuid>_<filename>`. Old versions are not served
+  through the API.
+
+### J. Ingestion reliability
+
+- Tasks retry up to 3 times with exponential backoff and jitter. After that the job is written to
+  `failed_ingestions` and shown at `GET /admin/dlq`; `POST /admin/dlq/{id}/retry` re-queues it.
+
+### K. Audit and retention
+
+- `audit_logs`: one row per answered question (including cache hits): user, workspace, question
+  and answer **after PII redaction**, and the retrieved sources. Deleted after
+  `AUDIT_RETENTION_DAYS` (default 90, `0` keeps them) by a daily `celery-beat` job.
+- `admin_events`: uploads, seed ingestion, registrations, group changes and DLQ retries with actor,
+  target and details. Never purged.
+
+### L. Deployment
+
+Docker Compose is the only supported deployment: application services (`api`, `celery-worker`,
+`celery-beat`, `frontend`, `streamlit`), infrastructure (`postgres`, `redis`, `qdrant`, `minio`,
+`ollama`, optional `keycloak`) and observability (`langfuse-web`, `langfuse-worker`, `clickhouse`,
+`langfuse-postgres`, `prometheus`, `grafana`). All images are pinned; secrets have no defaults.
+
+---
+
+## 5. Verification
+
+Automated (CI on every push):
+
+- `pytest` against PostgreSQL and Redis: ACL filtering, forged and mis-issued tokens, upload
+  validation and size limits, CSRF, DLQ, versioning and compensation, workspace isolation, PII
+  redaction in audit logs, retention, OIDC group mapping, the SSO session, Langfuse span export,
+  the async LLM path and Alembic upgrades of existing data.
+- Static checks: ruff, mypy, bandit, pip-audit (lock file), `npm audit`; frontend lint, unit tests
+  (PKCE) and build; both Docker images build.
+
+Against a live stack (manual, `python tests/evaluation.py`):
+
+- A golden set of 6 questions from the seed corpus, asked as different groups; any forbidden
+  source in the results (an ACL leak) or a missing expected source fails the run.
+- RAGAS faithfulness, answer relevancy and context recall on the generated answers.
+
+Not yet measured: latency targets under load, and a larger evaluation set (table lookups,
+multi-hop questions).
+
+---
+
+## 6. Why these choices
+
+| Choice | Reason |
+| :--- | :--- |
+| Filter in the vector store, not after retrieval | The LLM never sees what the user may not see |
+| PII redaction before embedding and before logging | Vectors, prompts and audit logs hold no raw personal data |
+| Refuse rather than guess | A wrong policy answer costs more than "I don't know" |
+| Unified hybrid search | One model, one index, exact-term recall without BM25 |
+| Async, retried ingestion with a DLQ | Uploads never block queries; failures are visible and recoverable |
+| Versions with soft deletes | Updates take effect immediately without losing history |
+
+---
+
+## 7. Roadmap
+
+Not implemented; listed so the rest of this document can be read as fact.
+
+- **Kubernetes / Helm** manifests and autoscaling of workers by queue depth.
+- **Model-serving service** for BGE-M3 and the reranker shared across processes (each API and
+  worker process loads its own copy today).
+- **LLM failover** (circuit breaker across models or backends).
+- **Per-document cache invalidation** instead of clearing the whole semantic cache.
+- **Orchestration frameworks** (LlamaIndex) and hosted parsers (LlamaParse) are not used; parsing
+  and retrieval are implemented directly.
+- **Token-based chunk size limits** for very long sections.
+- **OIDC refresh and RP-initiated logout**; workspace mapping from an IdP claim.
+- **Historical-version retrieval** for auditors through the API.
+- **Grafana dashboards** (Prometheus is scraped but no dashboards are provisioned).
+- **More PII recognisers** (employee IDs, internal project codes, non-US identifiers).
+- **Architecture decision records**: none are written yet; this document holds the decisions.

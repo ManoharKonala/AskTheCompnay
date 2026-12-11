@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { loginUser, logoutUser, setStoredSession, errorMessage } from "@/lib/api";
 import { useRouter } from "next/navigation";
+import { AUTH_MODE, beginOidcLogin, oidcConfigured } from "@/lib/oidc";
 
 const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true";
 
@@ -68,6 +69,17 @@ export default function LoginPage() {
     setPassword("");
     setError(null);
     setSuccess(`Selected '${role.user}'. Enter the configured password below to sign in.`);
+  };
+
+  const handleSso = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      await beginOidcLogin();
+    } catch (err) {
+      setError(errorMessage(err, "Could not start single sign-on"));
+      setLoading(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -188,17 +200,21 @@ export default function LoginPage() {
               Connect to your organization&apos;s Identity Provider (Keycloak, Okta, Ping, or Azure Active Directory) via standard OpenID Connect protocols.
             </p>
             <div className="mt-4 p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-400 font-mono space-y-1">
-              <div>AUTH_MODE: {process.env.NEXT_PUBLIC_AUTH_MODE || "local"}</div>
-              <div>SSO Endpoint: Keycloak /protocol/openid-connect/auth</div>
+              <div>AUTH_MODE: {AUTH_MODE}</div>
+              <div>Flow: Authorization Code + PKCE (S256)</div>
+              {!oidcConfigured() && (
+                <div className="text-amber-300/80">
+                  SSO needs NEXT_PUBLIC_AUTH_MODE=oidc, NEXT_PUBLIC_OIDC_ISSUER_URL and NEXT_PUBLIC_OIDC_CLIENT_ID.
+                </div>
+              )}
             </div>
           </div>
 
           <div className="space-y-2">
             <button
-              onClick={() => {
-                alert("OIDC SSO redirect placeholder. Configure OIDC_ISSUER_URL in backend .env to connect live Keycloak instance.");
-              }}
-              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs transition shadow-md shadow-indigo-600/20"
+              onClick={handleSso}
+              disabled={loading || !oidcConfigured()}
+              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs transition shadow-md shadow-indigo-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Log in with Keycloak / Okta SSO →
             </button>

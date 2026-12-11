@@ -309,6 +309,10 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
         NEXT_PUBLIC_DEMO_MODE: ${NEXT_PUBLIC_DEMO_MODE:-false}
+        # SSO in the browser; must match AUTH_MODE / OIDC_* on the API (the IdP client is public + PKCE).
+        NEXT_PUBLIC_AUTH_MODE: ${AUTH_MODE:-local}
+        NEXT_PUBLIC_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+        NEXT_PUBLIC_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
     ports:
       - "3000:3000"
     depends_on:
