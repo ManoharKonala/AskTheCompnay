@@ -171,19 +171,49 @@ def cache_report(search: Any) -> dict[str, Any]:
     return {"works_on_this_redis": works, "wrong_answers_served": wrong, "pairs": pairs}
 
 
+class NoHyde:
+    """Stands in for the LLM, so retrieval can be measured on the raw question."""
+
+    def generate_hyde(self, _question: str) -> str:
+        return ""
+
+
+def retrieval_report(search: Any, cases: list[dict[str, Any]], limit: int) -> dict[str, Any]:
+    """Hybrid search and reranker on the raw question, without the hypothetical answer."""
+    llm, search._llm_service = search._llm_service, NoHyde()
+    try:
+        ranks, scores, off_topic = [], {}, {}
+        for item in cases:
+            chunks = search.search(item["question"], item["groups"], limit=limit)
+            ranks.append(rank_of_relevant(chunks, item))
+            scores[item["question"]] = chunks[0]["rerank_score"] if chunks else None
+        for item in UNANSWERABLE:
+            chunks = search.search(item["question"], item["groups"], limit=limit)
+            off_topic[item["question"]] = chunks[0]["rerank_score"] if chunks else None
+    finally:
+        search._llm_service = llm
+    return {**ranking_scores(ranks), "gate_threshold": GATE_THRESHOLD,
+            "answerable_top_scores": scores, "unanswerable_top_scores": off_topic}
+
+
 def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, Any]:
-    """One question through the app's own search and answer path."""
+    """One question through the app's own search and answer path. A timeout is recorded, not raised."""
+    from src.retrieval.llm import LLMServiceError
+
     started = time.monotonic()
-    chunks = search.search(item["question"], item["groups"], limit=limit)
-    searched = time.monotonic()
-    answer, citations = llm.generate_answer(item["question"], chunks)
+    chunks: list[dict[str, Any]] = []
+    answer, citations, error = "", [], None
+    try:
+        chunks = search.search(item["question"], item["groups"], limit=limit)
+        answer, citations = llm.generate_answer(item["question"], chunks)
+    except LLMServiceError as exc:
+        error = str(exc)
     return {
-        "question": item["question"], "answer": answer, "citations": citations,
+        "question": item["question"], "answer": answer, "citations": citations, "error": error,
         "sources": [c["filename"] for c in chunks],
         "top_score": chunks[0].get("rerank_score") if chunks else None,
         "refused": is_refusal(answer), "leaks": leaked_sources(chunks, item["groups"]),
-        "chunks": chunks,
-        "search_s": round(searched - started, 1), "answer_s": round(time.monotonic() - searched, 1),
+        "chunks": chunks, "seconds": round(time.monotonic() - started, 1),
     }
 
 
@@ -209,6 +239,7 @@ def pipeline_report(search: Any, llm: Any, limit: int, cases: list[dict[str, Any
             "correct": f"{sum(r['correct'] for r in answerable)}/{len(answerable)}",
             "cited_right_source": f"{sum(r['cited_source'] for r in answerable)}/{len(answerable)}",
             "wrongly_refused": f"{sum(r['refused'] for r in answerable)}/{len(answerable)}",
+            "llm_errors": sum(r["error"] is not None for r in answerable + unanswerable),
             "unanswerable_refused": f"{sum(r['refused'] for r in unanswerable)}/{len(unanswerable)}",
         },
         "acl_leaks": [f"{r['question']} -> {r['leaks']}" for r in answerable + unanswerable if r["leaks"]],
@@ -267,7 +298,7 @@ def annotate(title: str, body: Any, level: str = "notice") -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live embedding, retrieval and answer quality report")
     parser.add_argument("--limit", type=int, default=5, help="chunks retrieved per question (/query uses 5)")
-    parser.add_argument("--llm-timeout", type=float, default=600.0, help="seconds per LLM call; CPU runners are slow")
+    parser.add_argument("--llm-timeout", type=float, default=1500.0, help="seconds per LLM call; CPU runners are slow")
     parser.add_argument("--json", help="write the full report to this file")
     args = parser.parse_args(argv)
 
@@ -278,7 +309,15 @@ def main(argv: list[str] | None = None) -> int:
     from src.retrieval.search import SearchService
 
     llm = LLMService()
-    llm._client = httpx.Client(timeout=args.llm_timeout)
+    llm_calls: list[dict[str, int]] = []
+
+    def record_tokens(response: httpx.Response) -> None:
+        response.read()
+        if response.is_success:
+            body = response.json()
+            llm_calls.append({"prompt": body.get("prompt_eval_count", 0), "output": body.get("eval_count", 0)})
+
+    llm._client = httpx.Client(timeout=args.llm_timeout, event_hooks={"response": [record_tokens]})
     search = SearchService(llm_service=llm)
     if search.reranker is None:
         annotate("Reranker", "BGE-Reranker did not load, so every answer would be refused.", "error")
@@ -301,20 +340,23 @@ def main(argv: list[str] | None = None) -> int:
     annotate("Embedding", report["embedding"])
     report["semantic_cache"] = cache_report(search)
     annotate("Semantic cache", report["semantic_cache"])
+    report["retrieval_without_hyde"] = retrieval_report(search, cases, args.limit)
+    annotate("Retrieval without HyDE", report["retrieval_without_hyde"])
     report.update(pipeline_report(search, llm, args.limit, cases))
+    # Ollama silently cuts a prompt to the model's context window, so the longest prompt matters.
+    report["llm_tokens"] = {
+        "calls": len(llm_calls),
+        "longest_prompt": max((c["prompt"] for c in llm_calls), default=0),
+        "longest_output": max((c["output"] for c in llm_calls), default=0),
+    }
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
 
-    annotate("Summary", {key: report[key] for key in ("model", "chunks", "retrieval", "answers", "acl_leaks")})
+    summary = ("model", "chunks", "retrieval", "answers", "llm_tokens", "acl_leaks")
+    annotate("Summary", {key: report[key] for key in summary})
     annotate("Answerable questions", report["answerable"])
     annotate("Unanswerable questions", report["unanswerable"])
-    gate = {
-        "threshold": GATE_THRESHOLD,
-        "answerable_top_scores": [r["top_score"] for r in report["answerable"]],
-        "unanswerable_top_scores": [r["top_score"] for r in report["unanswerable"]],
-    }
-    annotate("Confidence gate", gate)
     if report["acl_leaks"]:
         annotate("ACL leaks", report["acl_leaks"], "error")
         return 1
