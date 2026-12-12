@@ -38,7 +38,7 @@ graph TD
     A["Upload: PDF, Markdown, Slack JSON, CSV/XLSX"] --> B["FastAPI /ingest/file"]
     B --> S3["MinIO"]
     B --> C["Celery worker (retries, DLQ)"]
-    C --> P["Parsers: Unstructured (PDF + OCR, tables), Markdown headings, Slack threads"]
+    C --> P["Parsers: Unstructured (PDF + OCR), pandas (CSV/XLSX), Markdown headings, Slack threads"]
     P --> H["Presidio PII redaction"]
     H --> J["MinHash LSH near-duplicate filter (per workspace)"]
     J --> K["BGE-M3 dense + sparse"]

@@ -109,7 +109,7 @@ Versions from `requirements.lock` (installed with the CPU PyTorch index) and `fr
 | Auth | pyjwt (local HS256 + OIDC RS256/JWKS), bcrypt | 2.15.1, 4.1.2 |
 | ORM / migrations | sqlalchemy / alembic | 2.0.23 / 1.20.1 |
 | Queue | celery, redis | 5.4.0, 5.0.1 |
-| Parsing | unstructured (PDF `hi_res` with Tesseract, CSV/XLSX) | 0.27.39 |
+| Parsing | unstructured (PDF `hi_res` with Tesseract) | 0.27.39 |
 | PII | presidio-analyzer / presidio-anonymizer, spacy | 2.2.366, 3.8.18 |
 | Dedup | datasketch (MinHash LSH) | 2.0.0 |
 | Embeddings / reranker | FlagEmbedding (BGE-M3, BGE-Reranker-v2-m3), transformers, torch (CPU) | 1.4.2, 5.27.0, 2.15.0 |
@@ -177,7 +177,7 @@ sequenceDiagram
 
     User->>API: question (cookie or Bearer token)
     API->>API: verify token → user, groups, workspace
-    API->>Cache: nearest cached question (distance < 0.06, same numbers and codes, same workspace, groups covered)
+    API->>Cache: nearest cached question (distance < 0.06, same wording, same workspace, groups covered)
     alt hit
         Cache-->>API: answer
     else miss

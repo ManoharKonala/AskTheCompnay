@@ -33,7 +33,7 @@ graph TD
     C --> D{"Parser by extension"}
     D -->|.md| E["Split on Markdown headings"]
     D -->|.json| F["Slack: group messages into threads (gap < 10 min)"]
-    D -->|.csv / .xlsx| G["Unstructured partition + chunk_by_title"]
+    D -->|.csv / .xlsx| G["pandas: one line per row, each value with its heading"]
     D -->|.pdf| H["Unstructured hi_res (layout + Tesseract OCR) + chunk_by_title"]
     E & F & G & H --> I["Presidio PII redaction (fail closed)"]
     I --> J["MinHash LSH (threshold 0.9, 128 perms) within the workspace"]
@@ -42,7 +42,7 @@ graph TD
     J --> M[("PostgreSQL: documents (versioned), document_chunks")]
     C -.->|3 retries exhausted| N[("failed_ingestions (DLQ)")]
 
-    Q["POST /query"] --> R{"Semantic cache: same workspace, groups covered, distance < 0.06, same numbers"}
+    Q["POST /query"] --> R{"Semantic cache: same workspace, groups covered, distance < 0.06, same wording"}
     R -->|hit| S["Answer + audit log"]
     R -->|miss| T["HyDE: LLM writes a hypothetical answer"]
     T --> U["Qdrant: dense + sparse prefetch, RRF, ACL + workspace + is_active filter"]
@@ -61,7 +61,7 @@ graph TD
 | :--- | :--- |
 | API | FastAPI (`src/main.py`), rate limited with slowapi (query 30/min, login 10/min, register 5/min) |
 | Workers | Celery + Redis broker; `celery-beat` for scheduled jobs |
-| Parsing | `unstructured` (PDF hi_res with Tesseract, CSV/XLSX); own Markdown and Slack parsers |
+| Parsing | `unstructured` (PDF hi_res with Tesseract); pandas/openpyxl for CSV/XLSX; own Markdown and Slack parsers |
 | PII | Microsoft Presidio with spaCy: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN` |
 | Deduplication | `datasketch` MinHash LSH, stored in Redis |
 | Embeddings | BGE-M3 via FlagEmbedding: 1024-dim dense + lexical (sparse) weights in one pass |
@@ -96,7 +96,7 @@ Rank Fusion in one Qdrant call.
 | :--- | :--- |
 | Markdown / Confluence | One chunk per heading section |
 | Slack export | Messages sorted by timestamp; a gap of 10 minutes or more starts a new thread; one chunk per thread |
-| CSV / Excel | `unstructured` partition, grouped with `chunk_by_title` so tables stay with their headers |
+| CSV / Excel | Every sheet is read with pandas; one line per row with each value behind its heading, split at about 1,000 characters |
 | PDF | `unstructured` `hi_res` (layout detection, Tesseract OCR for scans), then `chunk_by_title` |
 
 Structure-aware chunks keep a table or a thread intact instead of cutting it at an arbitrary token
@@ -154,8 +154,11 @@ count. Very long sections are not split further today.
 
 ### H. Semantic cache
 
-- Key: the BGE-M3 dense vector of the question. A hit needs cosine distance < 0.06 (`SEMANTIC_CACHE_MAX_DISTANCE`), the same numbers and codes in both questions (Q3, L2), the same
-  workspace, and a cached answer whose source groups are all within the caller's groups.
+- Key: the BGE-M3 dense vector of the question. A hit needs cosine distance < 0.06 (`SEMANTIC_CACHE_MAX_DISTANCE`),
+  the same words in the same order (apart from fillers such as "what is the"), the same workspace, and a cached answer whose source groups are all within the caller's groups.
+- The word check is there because distance alone is not safe: in the live quality run "paid leave" and
+  "unpaid leave" questions were closer (0.031) than two wordings of one question (0.041). The price is
+  that a reworded question is answered by the LLM again.
 - Entries expire after one hour.
 - **Invalidation:** when a new version of any document is ingested, every `cache:*` entry is
   deleted. This is coarse but never serves an answer built from a superseded version.
