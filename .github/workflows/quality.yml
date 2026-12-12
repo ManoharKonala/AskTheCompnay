@@ -74,8 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The configured default, and a smaller model that finishes sooner on a CPU runner.
-        model: ["llama3.1:8b", "llama3.2:3b"]
+        model: ["llama3.1:8b"]  # the configured default
     env:
       POSTGRES_DB: quality
       MODEL_NAME: ${{ matrix.model }}
@@ -137,3 +136,23 @@ jobs:
             quality.json
             quality.log
           if-no-files-found: ignore
+
+  without-docker:
+    # The script the Kaggle notebook uses, with a smaller model that finishes sooner on a CPU runner.
+    name: Kaggle script with llama3.2:3b
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run the report
+        run: |
+          set -o pipefail
+          OUT=$RUNNER_TEMP bash scripts/quality_without_docker.sh llama3.2:3b 2>&1 | tee script.log
+      - name: Show the last log lines on failure
+        if: failure()
+        run: |
+          text=$(tail -n 40 script.log | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=End of the script log::$text"
