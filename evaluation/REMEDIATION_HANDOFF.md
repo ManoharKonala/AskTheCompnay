@@ -247,3 +247,32 @@ Left for the owner:
   "Kubernetes-native", which the code does not support.
 - `src/check.txt` (owner note): check present retrieval, embedding and generation quality. The live
   `python tests/evaluation.py` run above is the starting point.
+
+---
+
+## 8. Live quality check (branch `quality/live-eval`)
+
+`python -m tests.quality_report` runs the real models, Qdrant, PostgreSQL, Redis and Ollama.
+`.github/workflows/quality.yml` runs it on every push to `quality/**` (70 to 115 minutes per model, CPU only).
+11 answerable questions, 6 that must be refused, 45 chunks: a small set, and scores move by about one question between runs.
+
+| Measured | Before fixes (3B) | 3B, two runs | 8B, two runs |
+|---|---|---|---|
+| Correct answers | 5/10 | 9/11, 8/11 | 7/11, 7/11 |
+| Wrong answers | 1 | 0, 1 | 0, 0 |
+| Unanswerable questions refused | 6/6 | 6/6, 6/6 | 6/6, 6/6 |
+| Right chunk ranked first | 10/10 | 11/11 | 11/11 |
+| ACL leaks | 0 | 0 | 0 |
+
+These runs are before F-038. Without the old cutoff, both models refused all five off-topic questions it
+blocked and answered the doctor's note question correctly. That is why the cutoff is now -8.0; it rests on
+few questions, so recheck it on a larger set.
+
+- F-034 to F-038: see FINDINGS.csv. F-038 stays `PARTIAL` until a live rerun confirms it.
+- F-039 is open: a model can read the wrong table row and still cite the right file.
+- HyDE made no difference to ranking in these runs (recall@1 is 1.0 with and without it). Kept until a larger set is tested.
+- Migration 0002 is now verified on PostgreSQL with existing rows (upgrade, downgrade, upgrade).
+
+Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
+Docker Compose stack (commands in section 7), and the Docker image build with the new lock:
+`docker compose build api`.
