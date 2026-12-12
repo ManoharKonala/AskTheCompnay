@@ -4,6 +4,7 @@ accelerate==1.16.0
     # via
     #   flagembedding
     #   peft
+    #   unstructured-inference
 aiofiles==25.1.0
     # via unstructured-client
 alembic==1.20.1
@@ -66,6 +67,7 @@ cffi==2.1.1
     #   cryptography
 charset-normalizer==3.5.3
     # via
+    #   pdfminer-six
     #   requests
     #   unstructured
 click==8.5.1
@@ -101,10 +103,18 @@ confection==1.3.4
     #   spacy
     #   thinc
     #   weasel
+contourpy==1.3.3 ; python_full_version < '3.12' and sys_platform != 'win32'
+    # via matplotlib
+contourpy==1.4.0 ; (python_full_version >= '3.12' and sys_platform != 'win32') or (python_full_version == '3.12.*' and sys_platform == 'win32')
+    # via matplotlib
 cryptography==50.0.2
     # via
+    #   google-auth
+    #   pdfminer-six
     #   presidio-anonymizer
     #   pyjwt
+cycler==0.12.1 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via matplotlib
 cymem==2.0.16
     # via
     #   preshed
@@ -137,17 +147,38 @@ filetype==1.2.0
     # via unstructured
 flagembedding==1.4.2
     # via -r requirements.txt
+flatbuffers==26.12.11 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via onnxruntime
+fonttools==4.69.1 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via matplotlib
 fsspec==2026.6.0
     # via
     #   datasets
     #   huggingface-hub
     #   torch
+google-api-core==2.46.1
+    # via google-cloud-vision
+google-auth==2.63.5
+    # via
+    #   google-api-core
+    #   google-cloud-vision
+google-cloud-vision==3.16.0
+    # via unstructured
 googleapis-common-protos==1.76.0
-    # via opentelemetry-exporter-otlp-proto-http
+    # via
+    #   google-api-core
+    #   grpcio-status
+    #   opentelemetry-exporter-otlp-proto-http
 greenlet==3.5.6 ; platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64'
     # via sqlalchemy
 grpcio==1.86.0
-    # via qdrant-client
+    # via
+    #   google-api-core
+    #   google-cloud-vision
+    #   grpcio-status
+    #   qdrant-client
+grpcio-status==1.86.0
+    # via google-api-core
 h11==0.16.0
     # via
     #   httpcore
@@ -185,8 +216,10 @@ huggingface-hub==2.6.0
     #   kernels
     #   peft
     #   sentence-transformers
+    #   timm
     #   tokenizers
     #   transformers
+    #   unstructured-inference
 hyperframe==6.1.0
     # via h2
 idna==3.21
@@ -218,6 +251,8 @@ jsonschema-specifications==2025.9.1
     # via jsonschema
 kernels==0.19.1
     # via transformers
+kiwisolver==1.5.1 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via matplotlib
 kombu==5.7.0
     # via celery
 langdetect==1.0.9
@@ -231,6 +266,7 @@ llvmlite==0.50.0
 lxml==6.2.1
     # via
     #   ir-datasets
+    #   pikepdf
     #   unstructured
 lz4==4.4.5
     # via ir-datasets
@@ -242,12 +278,16 @@ markupsafe==3.0.4
     # via
     #   jinja2
     #   mako
+matplotlib==3.11.2 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured-inference
 mdurl==0.1.2
     # via markdown-it-py
 minio==7.2.7
     # via -r requirements.txt
 ml-dtypes==0.7.0
-    # via redisvl
+    # via
+    #   onnx
+    #   redisvl
 mpmath==1.3.0
     # via sympy
 multiprocess==0.70.19
@@ -271,11 +311,16 @@ numpy==2.4.6
     # via
     #   accelerate
     #   blis
+    #   contourpy
     #   datasets
     #   datasketch
     #   ir-datasets
+    #   matplotlib
     #   ml-dtypes
     #   numba
+    #   onnx
+    #   onnxruntime
+    #   opencv-python
     #   pandas
     #   peft
     #   presidio-analyzer
@@ -288,15 +333,24 @@ numpy==2.4.6
     #   spacy
     #   streamlit
     #   thinc
+    #   torchvision
     #   transformers
     #   unstructured
+    #   unstructured-inference
 olefile==0.47
     # via python-oxmsg
+onnx==1.23.2 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured-inference
+onnxruntime==1.32.0 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured-inference
+opencv-python==5.1.0.95 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured-inference
 openpyxl==3.1.5
     # via -r requirements.txt
 opentelemetry-api==1.46.1
     # via
     #   fastapi
+    #   google-api-core
     #   langfuse
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
@@ -330,27 +384,48 @@ packaging==24.2
     #   kernels
     #   langfuse
     #   limits
+    #   matplotlib
+    #   onnxruntime
     #   peft
+    #   pikepdf
     #   spacy
     #   streamlit
     #   thinc
     #   transformers
+    #   unstructured-pytesseract
     #   weasel
 pandas==3.1.2
     # via
     #   -r requirements.txt
     #   datasets
     #   streamlit
+    #   unstructured-inference
+pdf2image==1.17.1
+    # via unstructured
+pdfminer-six==20260107
+    # via
+    #   unstructured
+    #   unstructured-inference
 peft==0.22.0
     # via flagembedding
 pg8000==1.31.8
     # via -r requirements.txt
 phonenumbers==9.0.45
     # via presidio-analyzer
+pi-heif==1.4.0
+    # via unstructured
+pikepdf==10.18.4
+    # via unstructured
 pillow==13.0.0
     # via
     #   -r requirements.txt
+    #   matplotlib
+    #   pdf2image
+    #   pi-heif
+    #   pikepdf
     #   streamlit
+    #   torchvision
+    #   unstructured-pytesseract
 portalocker==3.2.0
     # via qdrant-client
 preshed==3.0.13
@@ -368,11 +443,21 @@ prometheus-fastapi-instrumentator==8.1.0
     # via -r requirements.txt
 prompt-toolkit==3.0.53
     # via click-repl
+proto-plus==1.29.0
+    # via
+    #   google-api-core
+    #   google-cloud-vision
 protobuf==7.36.2
     # via
     #   flagembedding
+    #   google-api-core
+    #   google-cloud-vision
     #   googleapis-common-protos
+    #   grpcio-status
+    #   onnx
+    #   onnxruntime
     #   opentelemetry-proto
+    #   proto-plus
     #   qdrant-client
     #   streamlit
 psutil==7.2.2
@@ -384,6 +469,10 @@ pyarrow==26.0.1
     # via
     #   datasets
     #   streamlit
+pyasn1==0.6.5
+    # via pyasn1-modules
+pyasn1-modules==0.4.2
+    # via google-auth
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
 pycryptodome==4.7.0
@@ -408,13 +497,20 @@ pygments==2.21.0
     # via rich
 pyjwt==2.15.1
     # via -r requirements.txt
-pypdf==7.3.0
-    # via unstructured-client
+pyparsing==3.3.3 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via matplotlib
+pypdf==6.21.4
+    # via
+    #   unstructured
+    #   unstructured-client
 pypdfium2==5.15.2
-    # via unstructured-client
+    # via
+    #   unstructured-client
+    #   unstructured-inference
 python-dateutil==4.0.0
     # via
     #   celery
+    #   matplotlib
     #   pandas
     #   pg8000
 python-dotenv==1.2.2
@@ -443,11 +539,14 @@ pyyaml==6.0.4
     #   peft
     #   presidio-analyzer
     #   redisvl
+    #   timm
     #   transformers
 qdrant-client==1.15.0
     # via -r requirements.txt
 rapidfuzz==3.14.7
-    # via unstructured
+    # via
+    #   unstructured
+    #   unstructured-inference
 redis==5.0.1
     # via
     #   -r requirements.txt
@@ -466,6 +565,7 @@ regex==2026.12.6
 requests==2.34.2
     # via
     #   -r requirements.txt
+    #   google-api-core
     #   ir-datasets
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
@@ -490,6 +590,7 @@ safetensors==0.8.0
     # via
     #   accelerate
     #   peft
+    #   timm
     #   transformers
 scikit-learn==1.9.1
     # via sentence-transformers
@@ -498,6 +599,7 @@ scipy==1.17.1
     #   datasketch
     #   scikit-learn
     #   sentence-transformers
+    #   unstructured-inference
 scramp==1.5.0
     # via pg8000
 sentence-transformers==6.3.0
@@ -561,6 +663,8 @@ thinc==8.3.14
     # via spacy
 threadpoolctl==3.8.0
     # via scikit-learn
+timm==1.0.32 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured-inference
 tldextract==5.4.0
     # via presidio-analyzer
 tokenizers==0.23.3
@@ -576,6 +680,9 @@ torch==2.15.0 ; sys_platform == 'darwin'
     #   flagembedding
     #   peft
     #   sentence-transformers
+    #   timm
+    #   torchvision
+    #   unstructured-inference
 torch==2.15.0+cpu ; sys_platform != 'darwin'
     # via
     #   -r requirements.txt
@@ -583,6 +690,13 @@ torch==2.15.0+cpu ; sys_platform != 'darwin'
     #   flagembedding
     #   peft
     #   sentence-transformers
+    #   timm
+    #   torchvision
+    #   unstructured-inference
+torchvision==0.29.2 ; sys_platform == 'darwin'
+    # via timm
+torchvision==0.29.2+cpu ; (python_full_version == '3.12.*' and sys_platform == 'win32') or (sys_platform != 'darwin' and sys_platform != 'win32')
+    # via timm
 tqdm==4.70.1
     # via
     #   datasets
@@ -599,6 +713,7 @@ transformers==5.27.0
     #   flagembedding
     #   peft
     #   sentence-transformers
+    #   unstructured-inference
 truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
     #   httpcore2
@@ -622,6 +737,7 @@ typing-extensions==4.16.0
     #   langfuse
     #   limits
     #   minio
+    #   onnx
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
@@ -651,6 +767,10 @@ tzdata==2026.6
 unstructured==0.27.39
     # via -r requirements.txt
 unstructured-client==0.47.0
+    # via unstructured
+unstructured-inference==1.6.19 ; python_full_version == '3.12.*' or sys_platform != 'win32'
+    # via unstructured
+unstructured-pytesseract==0.3.15
     # via unstructured
 urllib3==2.8.0
     # via
