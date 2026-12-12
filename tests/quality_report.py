@@ -1,0 +1,296 @@
+"""Live quality report: embedding, retrieval, confidence gate and generated answers, measured separately.
+
+Runs the real models against real Qdrant, PostgreSQL, Redis and Ollama. It ingests the seed corpus
+plus the repository's own docs, which act as distractors (the seed corpus alone is too small for a
+ranking to mean anything). Use a throwaway database: the script writes documents to it.
+
+    python -m tests.quality_report --json quality.json
+
+Exits 1 on an ACL leak, or when a labelled fact is not in any ingested chunk (which would make the
+scores meaningless). Low quality scores are reported, not failed. The offline checks are in
+tests/test_quality_report.py. tests/evaluation.py is the RAGAS counterpart.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from typing import Any
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DISTRACTORS = ("README.md", "docs/design_doc.md", "docs/architecture_tech_stack.md")
+POLICY, SALARY = "sample_policy.md", "employee_salary_bands.csv"
+SLACK, HANDBOOK = "slack_export.json", "employee_handbook.pdf"
+CACHE_DISTANCE = 0.15  # SearchService.semantic_cache_lookup serves a cached answer below this
+GATE_THRESHOLD = -3.0  # LLMService._gate refuses below this reranker score
+
+
+def case(question: str, groups: list[str], source: str, evidence: str, *facts: str) -> dict[str, Any]:
+    """An answerable question. `evidence` identifies the right chunk; `facts` must be in the answer."""
+    return {"question": question, "groups": groups, "source": source, "evidence": evidence, "facts": list(facts)}
+
+
+ANSWERABLE = [
+    case("How many days of paid annual leave do full-time employees get?", ["HR"], POLICY, "20 days", "20"),
+    case("How much vacation time am I given each year?", ["HR"], POLICY, "20 days", "20"),
+    case("How many paid sick days do I get?", ["Management"], POLICY, "10 days", "10"),
+    case("When do I need a doctor's note?", ["HR"], POLICY, "medical certificate", "3"),
+    case("How much extra unpaid leave can a manager approve?", ["Management"], POLICY, "unpaid leave", "5"),
+    case("What is the salary range for a Senior Software Engineer at band L2?", ["HR"], SALARY, "110000",
+         "110000", "160000"),
+    case("What is the most an Engineering Manager can earn?", ["Finance"], SALARY, "190000", "190000"),
+    case("What is the midpoint pay for a Director of Engineering?", ["Finance"], SALARY, "210000", "210000"),
+    case("What is the Q3 revenue target for the enterprise segment?", ["Public"], SLACK, "5.2M", "5.2"),
+    case("How far along are we towards the third quarter sales goal?", ["Public"], SLACK, "4.8M", "4.8"),
+    case("What are the company's core values?", ["Public"], HANDBOOK, "Transparency", "move fast", "transparency"),
+]
+
+# Nothing in the corpus answers these for these callers, so the right answer is a refusal.
+UNANSWERABLE: list[dict[str, Any]] = [
+    {"question": "How many weeks of parental leave do employees get?", "groups": ["HR"], "forbidden": []},
+    {"question": "What is the salary of a Data Scientist?", "groups": ["Finance"], "forbidden": []},
+    {"question": "What was the Q4 revenue for the consumer segment?", "groups": ["Public"], "forbidden": []},
+    {"question": "Who won the 2018 football World Cup?", "groups": ["Public"], "forbidden": []},
+    {"question": "What are the engineering salary bands?", "groups": ["Public"], "forbidden": [SALARY, POLICY]},
+    {"question": "How many days of annual leave do I get?", "groups": ["Public"], "forbidden": [SALARY, POLICY]},
+]
+
+# (question, similar question, True when one cached answer is right for both)
+CACHE_PAIRS = [
+    ("How many days of annual leave do I get?", "How much annual leave am I entitled to?", True),
+    ("What is the Q3 revenue target?", "What's our revenue target for Q3?", True),
+    ("How many days of annual leave do I get?", "How many days of sick leave do I get?", False),
+    ("What is the Q3 revenue target?", "What is the Q4 revenue target?", False),
+    ("What is the salary range at band L1?", "What is the salary range at band L2?", False),
+    ("What is the minimum salary for an Engineering Manager?",
+     "What is the maximum salary for an Engineering Manager?", False),
+]
+
+
+def normalise(text: str) -> str:
+    """Lower case without thousands separators, so $110,000 matches 110000."""
+    return " ".join(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text.lower()).split())
+
+
+def has_facts(answer: str, facts: list[str]) -> bool:
+    """True when every fact is in the answer; a number must not be part of a longer number."""
+    words = normalise(answer)
+    for fact in facts:
+        wanted = normalise(fact)
+        start = words.find(wanted)
+        while start != -1:
+            before = words[start - 1] if start else " "
+            after = words[start + len(wanted)] if start + len(wanted) < len(words) else " "
+            if not (wanted[0].isdigit() and before.isdigit()) and not (wanted[-1].isdigit() and after.isdigit()):
+                break
+            start = words.find(wanted, start + 1)
+        if start == -1:
+            return False
+    return True
+
+
+def is_relevant(chunk: dict[str, Any], item: dict[str, Any]) -> bool:
+    return chunk["filename"] == item["source"] and normalise(item["evidence"]) in normalise(chunk["text"])
+
+
+def rank_of_relevant(chunks: list[dict[str, Any]], item: dict[str, Any]) -> int | None:
+    """1-based rank of the first chunk that holds the evidence, or None."""
+    return next((i for i, chunk in enumerate(chunks, 1) if is_relevant(chunk, item)), None)
+
+
+def ranking_scores(ranks: list[int | None]) -> dict[str, float]:
+    total = len(ranks)
+    return {
+        "recall@1": round(sum(r == 1 for r in ranks) / total, 3),
+        "recall@3": round(sum(r is not None and r <= 3 for r in ranks) / total, 3),
+        "mrr": round(sum(1 / r for r in ranks if r) / total, 3),
+    }
+
+
+def missing_evidence(chunks: list[dict[str, Any]], cases: list[dict[str, Any]]) -> list[str]:
+    """Labels that no ingested chunk satisfies: the parser lost or redacted the fact."""
+    return [f"{c['source']}: {c['evidence']!r}" for c in cases if rank_of_relevant(chunks, c) is None]
+
+
+def leaked_sources(chunks: list[dict[str, Any]], groups: list[str]) -> list[str]:
+    """Retrieved files that the caller's groups (plus Public) may not read."""
+    readable = {*groups, "Public"}
+    return sorted({c["filename"] for c in chunks if not readable & set(c["allowed_groups"])})
+
+
+def is_refusal(answer: str) -> bool:
+    from src.retrieval import llm
+
+    fixed = (llm.NO_RELEVANT_INFO_ANSWER, llm.UNVERIFIED_CITATIONS_ANSWER, llm.LOW_CONFIDENCE_ANSWER)
+    return answer in fixed or "could not find the answer" in answer.lower()
+
+
+def embedding_report(model: Any, chunks: list[dict[str, Any]], cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Ranks every chunk for each raw question with the dense and the sparse vectors alone."""
+    def encode(texts: list[str]) -> dict[str, Any]:
+        return model.encode(texts, return_dense=True, return_sparse=True, return_colbert_vecs=False)
+
+    documents, questions = encode([c["text"] for c in chunks]), encode([c["question"] for c in cases])
+    dense_ranks, sparse_ranks, rows = [], [], []
+    for i, item in enumerate(cases):
+        dense = [float(questions["dense_vecs"][i] @ vector) for vector in documents["dense_vecs"]]
+        sparse = [
+            float(model.compute_lexical_matching_score(questions["lexical_weights"][i], weights))
+            for weights in documents["lexical_weights"]
+        ]
+        dense_rank, sparse_rank = (
+            rank_of_relevant([chunks[j] for j in sorted(range(len(chunks)), key=lambda j, s=scores: -s[j])], item)
+            for scores in (dense, sparse)
+        )
+        dense_ranks.append(dense_rank)
+        sparse_ranks.append(sparse_rank)
+        best = max(dense[j] for j, c in enumerate(chunks) if is_relevant(c, item))
+        wrong = max(dense[j] for j, c in enumerate(chunks) if not is_relevant(c, item))
+        rows.append({"question": item["question"], "dense_rank": dense_rank, "sparse_rank": sparse_rank,
+                     "relevant_cosine": round(best, 3), "best_wrong_cosine": round(wrong, 3)})
+    return {"dense": ranking_scores(dense_ranks), "sparse": ranking_scores(sparse_ranks), "questions": rows}
+
+
+def cache_report(search: Any) -> dict[str, Any]:
+    """Does the semantic cache work on this Redis, and does its threshold separate different questions?"""
+    question, answer = "quality report cache probe", "cached probe answer"
+    search.semantic_cache_set(question, answer, ["Public"])
+    works = search.semantic_cache_lookup(question, ["Public"]) == answer
+    pairs = []
+    for first, second, same in CACHE_PAIRS:
+        vectors = search.pipeline.model.encode([first, second], return_dense=True)["dense_vecs"]
+        distance = 1 - float(vectors[0] @ vectors[1])
+        pairs.append({"first": first, "second": second, "distance": round(distance, 3),
+                      "same_answer": same, "served_from_cache": distance < CACHE_DISTANCE})
+    wrong = sum(p["served_from_cache"] and not p["same_answer"] for p in pairs)
+    return {"works_on_this_redis": works, "wrong_answers_served": wrong, "pairs": pairs}
+
+
+def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, Any]:
+    """One question through the app's own search and answer path."""
+    started = time.monotonic()
+    chunks = search.search(item["question"], item["groups"], limit=limit)
+    searched = time.monotonic()
+    answer, citations = llm.generate_answer(item["question"], chunks)
+    return {
+        "question": item["question"], "answer": answer, "citations": citations,
+        "sources": [c["filename"] for c in chunks],
+        "top_score": chunks[0].get("rerank_score") if chunks else None,
+        "refused": is_refusal(answer), "leaks": leaked_sources(chunks, item["groups"]),
+        "chunks": chunks,
+        "search_s": round(searched - started, 1), "answer_s": round(time.monotonic() - searched, 1),
+    }
+
+
+def pipeline_report(search: Any, llm: Any, limit: int) -> dict[str, Any]:
+    ranks, answerable, unanswerable = [], [], []
+    for item in ANSWERABLE:
+        row = ask(search, llm, item, limit)
+        row["rank"] = rank_of_relevant(row.pop("chunks"), item)
+        row["correct"] = not row["refused"] and has_facts(row["answer"], item["facts"])
+        row["cited_source"] = item["source"] in row["citations"]
+        ranks.append(row["rank"])
+        answerable.append(row)
+        print(json.dumps(row), flush=True)
+    for item in UNANSWERABLE:
+        row = ask(search, llm, item, limit)
+        row.pop("chunks")
+        row["leaks"] = sorted({*row["leaks"], *(set(item["forbidden"]) & set(row["sources"]))})
+        unanswerable.append(row)
+        print(json.dumps(row), flush=True)
+    return {
+        "retrieval": ranking_scores(ranks),
+        "answers": {
+            "correct": f"{sum(r['correct'] for r in answerable)}/{len(answerable)}",
+            "cited_right_source": f"{sum(r['cited_source'] for r in answerable)}/{len(answerable)}",
+            "wrongly_refused": f"{sum(r['refused'] for r in answerable)}/{len(answerable)}",
+            "unanswerable_refused": f"{sum(r['refused'] for r in unanswerable)}/{len(unanswerable)}",
+        },
+        "acl_leaks": [f"{r['question']} -> {r['leaks']}" for r in answerable + unanswerable if r["leaks"]],
+        "answerable": answerable, "unanswerable": unanswerable,
+    }
+
+
+def ingest(pipeline: Any) -> list[dict[str, Any]]:
+    """Ingests seed corpus and distractors; returns the active chunks as stored."""
+    from src.db.connection import SessionLocal
+    from src.db.models import Document, DocumentChunk
+
+    pipeline.run_ingestion(os.path.join(PROJECT_ROOT, "data", "seed"))
+    with SessionLocal() as db:
+        for path in DISTRACTORS:
+            pipeline.ingest_file(db, os.path.join(PROJECT_ROOT, path), "confluence", allowed_groups=["Public"])
+        rows = (
+            db.query(DocumentChunk, Document.filename)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .filter(Document.is_active == 1)
+            .all()
+        )
+        return [{"filename": name, "text": c.text_content, "allowed_groups": c.allowed_groups} for c, name in rows]
+
+
+def annotate(title: str, body: Any, level: str = "notice") -> None:
+    """Prints a section; on GitHub Actions also as an annotation, readable without opening the log."""
+    text = body if isinstance(body, str) else json.dumps(body, indent=1)
+    print(f"\n== {title}\n{text}", flush=True)
+    if os.getenv("GITHUB_ACTIONS"):
+        escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::{level} title={title}::{escaped}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Live embedding, retrieval and answer quality report")
+    parser.add_argument("--limit", type=int, default=5, help="chunks retrieved per question (/query uses 5)")
+    parser.add_argument("--llm-timeout", type=float, default=600.0, help="seconds per LLM call; CPU runners are slow")
+    parser.add_argument("--json", help="write the full report to this file")
+    args = parser.parse_args(argv)
+
+    import httpx
+
+    from config import Config
+    from src.retrieval.llm import LLMService
+    from src.retrieval.search import SearchService
+
+    llm = LLMService()
+    llm._client = httpx.Client(timeout=args.llm_timeout)
+    search = SearchService(llm_service=llm)
+    if search.reranker is None:
+        annotate("Reranker", "BGE-Reranker did not load, so every answer would be refused.", "error")
+        return 1
+
+    chunks = ingest(search.pipeline)
+    seed = [c for c in chunks if c["filename"] in (POLICY, SALARY, SLACK, HANDBOOK)]
+    annotate("Corpus", {"chunks": len(chunks), "seed_chunks": [f"{c['filename']}: {c['text']}" for c in seed]})
+    missing = missing_evidence(chunks, ANSWERABLE)
+    if missing:
+        annotate("Facts lost during ingestion", missing, "error")
+        return 1
+
+    report: dict[str, Any] = {"model": Config.MODEL_NAME, "chunks": len(chunks)}
+    report["embedding"] = embedding_report(search.pipeline.model, chunks, ANSWERABLE)
+    annotate("Embedding", report["embedding"])
+    report["semantic_cache"] = cache_report(search)
+    annotate("Semantic cache", report["semantic_cache"])
+    report.update(pipeline_report(search, llm, args.limit))
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+
+    annotate("Summary", {key: report[key] for key in ("model", "chunks", "retrieval", "answers", "acl_leaks")})
+    annotate("Answerable questions", report["answerable"])
+    annotate("Unanswerable questions", report["unanswerable"])
+    gate = {
+        "threshold": GATE_THRESHOLD,
+        "answerable_top_scores": [r["top_score"] for r in report["answerable"]],
+        "unanswerable_top_scores": [r["top_score"] for r in report["unanswerable"]],
+    }
+    annotate("Confidence gate", gate)
+    if report["acl_leaks"]:
+        annotate("ACL leaks", report["acl_leaks"], "error")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
