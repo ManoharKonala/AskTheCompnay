@@ -1,0 +1,138 @@
+name: Live quality report
+
+# Real models on real services: slow (CPU only), so it is not part of the CI pipeline.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model that writes HyDE text and answers
+        default: "llama3.1:8b"
+  push:
+    branches: ["quality/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_ENV: dev
+  POSTGRES_USER: askthecompany
+  POSTGRES_PASSWORD: test_password
+  POSTGRES_HOST: localhost
+
+jobs:
+  migration:
+    name: Migration 0002 on PostgreSQL with data
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      POSTGRES_DB: migration_check
+      PGPASSWORD: test_password
+      DB: psql -h localhost -U askthecompany -d migration_check -v ON_ERROR_STOP=1 -tA
+    services:
+      postgres:
+        image: postgres:15.10-alpine
+        env:
+          POSTGRES_USER: askthecompany
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: migration_check
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - run: pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Create the old schema with a row in every table
+        run: |
+          alembic upgrade 0001_initial_schema
+          $DB <<'SQL'
+          INSERT INTO users (username, hashed_password, groups) VALUES ('old_user', 'x', '["HR"]');
+          INSERT INTO documents (filename, source_type, filepath, version, is_active) VALUES ('a.md', 'confluence', 'a.md', 1, 1);
+          INSERT INTO audit_logs (user_id, query, response) VALUES (1, 'q', 'r');
+          INSERT INTO failed_ingestions (filepath, source_type, error_message, retry_count, status) VALUES ('b.md', 'confluence', 'e', 0, 'failed');
+          SQL
+      - name: Upgrade and check that every row moved to the default workspace
+        run: |
+          alembic upgrade head
+          for table in users documents audit_logs failed_ingestions; do
+            test "$($DB -c "SELECT count(*) FROM $table WHERE workspace_id = 1")" = 1
+          done
+          test "$($DB -c "SELECT slug FROM workspaces")" = default
+      - name: Downgrade and upgrade again
+        run: |
+          alembic downgrade 0001_initial_schema
+          test "$($DB -c "SELECT count(*) FROM users")" = 1
+          alembic upgrade head
+
+  quality:
+    name: Embedding, retrieval and answer quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      POSTGRES_DB: quality
+      MODEL_NAME: ${{ inputs.model || 'llama3.1:8b' }}
+    # Same images as docker-compose.yml.
+    services:
+      postgres:
+        image: postgres:15.10-alpine
+        env:
+          POSTGRES_USER: askthecompany
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: quality
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      redis:
+        image: redis:7.4.1-alpine
+        ports: ["6379:6379"]
+      qdrant:
+        image: qdrant/qdrant:v1.15.4
+        ports: ["6333:6333"]
+      ollama:
+        image: ollama/ollama:0.5.12
+        ports: ["11434:11434"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0 poppler-utils tesseract-ocr
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m spacy download en_core_web_sm
+      - name: Pull the LLM
+        run: |
+          curl -fsS http://localhost:11434/api/pull -d "{\"model\": \"$MODEL_NAME\", \"stream\": false}" | tee pull.json
+          grep -q '"status":"success"' pull.json
+      - name: Run the report
+        run: |
+          set -o pipefail
+          free -h && df -h /
+          python -m tests.quality_report --json quality.json 2>&1 | tee quality.log
+      - name: Show the last log lines on failure
+        if: failure()
+        run: |
+          free -h
+          [ -f quality.log ] || exit 0
+          text=$(tail -n 40 quality.log | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=End of the report log::$text"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-report
+          path: |
+            quality.json
+            quality.log
+          if-no-files-found: ignore
