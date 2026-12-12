@@ -3,10 +3,6 @@ name: Live quality report
 # Real models on real services: slow (CPU only), so it is not part of the CI pipeline.
 on:
   workflow_dispatch:
-    inputs:
-      model:
-        description: Ollama model that writes HyDE text and answers
-        default: "llama3.1:8b"
   push:
     branches: ["quality/**"]
 
@@ -72,12 +68,17 @@ jobs:
           alembic upgrade head
 
   quality:
-    name: Embedding, retrieval and answer quality
+    name: Quality with ${{ matrix.model }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        # The configured default, and a smaller model that finishes sooner on a CPU runner.
+        model: ["llama3.1:8b", "llama3.2:3b"]
     env:
       POSTGRES_DB: quality
-      MODEL_NAME: ${{ inputs.model || 'llama3.1:8b' }}
+      MODEL_NAME: ${{ matrix.model }}
     # Same images as docker-compose.yml.
     services:
       postgres:
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quality-report
+          name: quality-report-${{ strategy.job-index }}
           path: |
             quality.json
             quality.log
