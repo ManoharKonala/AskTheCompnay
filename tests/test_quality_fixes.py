@@ -109,7 +109,11 @@ def test_f036_prompt_that_is_too_long_drops_the_weakest_chunks(monkeypatch):
 @pytest.mark.parametrize(
     ("question", "cached", "distance", "expected"),
     [
-        ("How much annual leave am I entitled to?", "How many days of annual leave do I get?", 0.041, True),
+        ("what's the Q3 revenue target", "What is our Q3 revenue target?", 0.02, True),
+        ("What is the Q3 revenue target?", "What is the Q3 revenue target?", 0.07, False),
+        ("Can a manager approve paid leave?", "Can a manager approve unpaid leave?", 0.031, False),
+        ("Can a manager review a director?", "Can a director review a manager?", 0.02, False),
+        ("What was the Q3 target?", "What is the Q3 target?", 0.01, False),
         ("What is the Q4 target?", "What is the Q3 target?", 0.01, False),
         ("Salary range at band L2?", "Salary range at band L1?", 0.01, False),
         ("What is the maximum salary?", "What is the minimum salary?", 0.1, False),

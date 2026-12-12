@@ -79,6 +79,7 @@ def test_semantic_cache_logic(mocker):
 
     # Multi-group answer (HR + Engineering): Engineering-only user MUST NOT hit
     service.redisvl_index.query.return_value = [{
+        "query_text": "query",
         "response_text": "multi-group secret",
         "allowed_groups": "HR,Engineering",
         "workspace_id": "1",  # entries are cached per workspace
@@ -89,6 +90,7 @@ def test_semantic_cache_logic(mocker):
 
     # Empty allowed_groups MUST NOT bypass ACLs
     service.redisvl_index.query.return_value = [{
+        "query_text": "query",
         "response_text": "untagged response",
         "allowed_groups": "",
         "workspace_id": "1",  # entries are cached per workspace
@@ -98,6 +100,7 @@ def test_semantic_cache_logic(mocker):
 
     # Now simulate a cache entry restricted only to 'Management'
     service.redisvl_index.query.return_value = [{
+        "query_text": "query",
         "response_text": "secret cached response",
         "allowed_groups": "Management",
         "workspace_id": "1",  # entries are cached per workspace
@@ -113,12 +116,14 @@ def test_semantic_cache_logic(mocker):
     # Shadowing test: closer Management entry must not shadow a valid Public entry
     service.redisvl_index.query.return_value = [
         {
+            "query_text": "query",
             "response_text": "management secret",
             "allowed_groups": "Management",
             "workspace_id": "1",  # entries are cached per workspace
             "vector_distance": 0.05,
         },
         {
+            "query_text": "query",
             "response_text": "public answer",
             "allowed_groups": "Public",
             "workspace_id": "1",  # entries are cached per workspace

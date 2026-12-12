@@ -1,5 +1,4 @@
 import logging
-import re
 from typing import Any
 
 try:
@@ -29,16 +28,26 @@ def build_acl_filter(user_groups: list[str], workspace_id: int) -> rest.Filter:
     )
 
 
+# Words that can differ between two questions without changing the answer.
+FILLER_WORDS = {"a", "an", "the", "of", "for", "in", "our", "is", "are", "what", "which", "please"}
+
+
+def question_words(text: str) -> list[str]:
+    """The words of a question that decide its answer, in order."""
+    words = (word.strip("?!.,;:\"'()[]").removesuffix("'s") for word in text.lower().replace("\u2019", "'").split())
+    return [word for word in words if word and word not in FILLER_WORDS]
+
+
 def can_reuse_answer(question: str, cached_question: str, distance: float) -> bool:
     """True when a cached answer also fits this question.
 
-    Embeddings barely separate "Q3 target" from "Q4 target", so besides being close, both questions
-    must name the same numbers and codes (Q3, L2, 2026).
+    Distance alone cannot decide: BGE-M3 puts "paid leave" and "unpaid leave" closer together (0.03) than
+    two wordings of one question (0.04). So the words that carry meaning must also be the same.
     """
-    def codes(text: str) -> set[str]:
-        return {word for word in re.findall(r"\w+", text.lower()) if any(ch.isdigit() for ch in word)}
-
-    return distance < Config.SEMANTIC_CACHE_MAX_DISTANCE and codes(question) == codes(cached_question)
+    return (
+        distance < Config.SEMANTIC_CACHE_MAX_DISTANCE
+        and question_words(question) == question_words(cached_question)
+    )
 
 
 class SearchService:

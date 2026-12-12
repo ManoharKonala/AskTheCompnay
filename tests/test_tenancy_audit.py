@@ -204,13 +204,15 @@ def test_semantic_cache_never_serves_another_workspace(monkeypatch):
     service.pipeline = MagicMock()
     service.pipeline.model.encode.return_value = {"dense_vecs": [[0.0] * 4]}
     service.redisvl_index.query.return_value = [
-        {"response_text": "other", "allowed_groups": "Public", "workspace_id": "2", "vector_distance": "0.01"},
-        {"response_text": "legacy entry", "allowed_groups": "Public", "vector_distance": "0.01"},
+        {"query_text": "q", "response_text": "other", "allowed_groups": "Public",
+         "workspace_id": "2", "vector_distance": "0.01"},
+        {"query_text": "q", "response_text": "legacy entry", "allowed_groups": "Public", "vector_distance": "0.01"},
     ]
 
     assert service.semantic_cache_lookup("q", ["Public"], workspace_id=1) is None
     service.redisvl_index.query.return_value.append(
-        {"response_text": "mine", "allowed_groups": "Public", "workspace_id": "1", "vector_distance": "0.02"}
+        {"query_text": "q", "response_text": "mine", "allowed_groups": "Public",
+         "workspace_id": "1", "vector_distance": "0.02"}
     )
     assert service.semantic_cache_lookup("q", ["Public"], workspace_id=1) == "mine"
 
