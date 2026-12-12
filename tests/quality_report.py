@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -199,13 +200,13 @@ def retrieval_report(search: Any, cases: list[dict[str, Any]], limit: int) -> di
             "answerable_top_scores": scores, "unanswerable_top_scores": off_topic}
 
 
-def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, Any]:
+def ask(search: Any, llm: Any, item: dict[str, Any], limit: int, last_reply: Callable[[], str]) -> dict[str, Any]:
     """One question through the app's own search and answer path. A timeout is recorded, not raised."""
-    from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, LLMServiceError
+    from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, UNVERIFIED_CITATIONS_ANSWER, LLMServiceError
 
     started = time.monotonic()
     chunks: list[dict[str, Any]] = []
-    answer, citations, error, without_gate = "", [], None, None
+    answer, citations, error, without_gate, discarded = "", [], None, None, None
     try:
         chunks = search.search(item["question"], item["groups"], limit=limit)
         answer, citations = llm.generate_answer(item["question"], chunks)
@@ -213,11 +214,14 @@ def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, An
             # What would the model say if the confidence gate let this question through?
             passed = [{**chunk, "rerank_score": 0.0} for chunk in chunks]
             without_gate, _ = llm.generate_answer(item["question"], passed)
+        if UNVERIFIED_CITATIONS_ANSWER in (answer, without_gate):
+            discarded = last_reply()
+            without_gate = None if without_gate is None else f"discarded: {discarded}"
     except LLMServiceError as exc:
         error = str(exc)
     return {
         "question": item["question"], "answer": answer, "citations": citations, "error": error,
-        "without_gate": without_gate,
+        "without_gate": without_gate, "discarded": discarded,
         "sources": [c["filename"] for c in chunks],
         "top_score": chunks[0].get("rerank_score") if chunks else None,
         "refused": is_refusal(answer), "leaks": leaked_sources(chunks, item["groups"]),
@@ -225,10 +229,13 @@ def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, An
     }
 
 
-def pipeline_report(search: Any, llm: Any, limit: int, cases: list[dict[str, Any]]) -> dict[str, Any]:
+def pipeline_report(
+    search: Any, llm: Any, limit: int, cases: list[dict[str, Any]], last_reply: Callable[[], str] = str
+) -> dict[str, Any]:
+    """Every question through the app. `last_reply` returns the model's raw text, before the citation check."""
     ranks, answerable, unanswerable = [], [], []
     for item in cases:
-        row = ask(search, llm, item, limit)
+        row = ask(search, llm, item, limit, last_reply)
         row["rank"] = rank_of_relevant(row.pop("chunks"), item)
         row["correct"] = not row["refused"] and has_facts(row["answer"], item["facts"])
         row["cited_source"] = item["source"] in row["citations"]
@@ -236,7 +243,7 @@ def pipeline_report(search: Any, llm: Any, limit: int, cases: list[dict[str, Any
         answerable.append(row)
         print(json.dumps(row), flush=True)
     for item in UNANSWERABLE:
-        row = ask(search, llm, item, limit)
+        row = ask(search, llm, item, limit, last_reply)
         row.pop("chunks")
         row["leaks"] = sorted({*row["leaks"], *(set(item["forbidden"]) & set(row["sources"]))})
         unanswerable.append(row)
@@ -306,6 +313,8 @@ def compact(rows: list[dict[str, Any]]) -> str:
         text = (row["error"] or row["answer"])[:150]
         if row.get("without_gate"):
             text = f"without the gate: {row['without_gate'][:150]}"
+        elif row.get("discarded"):
+            text = f"discarded for its citations: {row['discarded'][:200]}"
         return f"{verdict(row)} | {score} | {row['seconds']}s | {row['question']} | {text}"
 
     return "\n".join(line(row) for row in rows)
@@ -334,13 +343,14 @@ def main(argv: list[str] | None = None) -> int:
     from src.retrieval.search import SearchService
 
     llm = LLMService()
-    llm_calls: list[dict[str, int]] = []
+    llm_calls: list[dict[str, Any]] = []
 
     def record_tokens(response: httpx.Response) -> None:
         response.read()
         if response.is_success:
             body = response.json()
-            llm_calls.append({"prompt": body.get("prompt_eval_count", 0), "output": body.get("eval_count", 0)})
+            llm_calls.append({"prompt": body.get("prompt_eval_count", 0), "output": body.get("eval_count", 0),
+                              "text": body.get("response", "")})
 
     llm._client = httpx.Client(timeout=args.llm_timeout, event_hooks={"response": [record_tokens]})
     search = SearchService(llm_service=llm)
@@ -367,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     annotate("Semantic cache", report["semantic_cache"])
     report["retrieval_without_hyde"] = retrieval_report(search, cases, args.limit)
     annotate("Retrieval without HyDE", report["retrieval_without_hyde"])
-    report.update(pipeline_report(search, llm, args.limit, cases))
+    report.update(pipeline_report(search, llm, args.limit, cases, lambda: llm_calls[-1]["text"]))
     # Ollama silently cuts a prompt to the model's context window, so the longest prompt matters.
     report["llm_tokens"] = {
         "calls": len(llm_calls),
