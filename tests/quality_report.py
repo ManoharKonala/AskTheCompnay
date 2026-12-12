@@ -27,7 +27,6 @@ POLICY, SALARY = "sample_policy.md", "employee_salary_bands.csv"
 SLACK, HANDBOOK = "slack_export.json", "employee_handbook.pdf"
 SEED_FILES = (("confluence", POLICY, "confluence"), ("excel", SALARY, "excel"),
               ("slack", SLACK, "slack"), ("pdfs", HANDBOOK, "pdf"))
-GATE_THRESHOLD = -3.0  # LLMService._gate refuses below this reranker score
 
 
 def case(question: str, groups: list[str], source: str, evidence: str, *facts: str) -> dict[str, Any]:
@@ -129,7 +128,7 @@ def is_refusal(answer: str) -> bool:
     from src.retrieval import llm
 
     fixed = (llm.NO_RELEVANT_INFO_ANSWER, llm.UNVERIFIED_CITATIONS_ANSWER, llm.LOW_CONFIDENCE_ANSWER)
-    return answer in fixed or "could not find the answer" in answer.lower()
+    return answer in fixed or llm.NOT_FOUND_ANSWER.lower().rstrip(".") in answer.lower()
 
 
 def embedding_report(model: Any, chunks: list[dict[str, Any]], cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -184,6 +183,8 @@ class NoHyde:
 
 def retrieval_report(search: Any, cases: list[dict[str, Any]], limit: int) -> dict[str, Any]:
     """Hybrid search and reranker on the raw question, without the hypothetical answer."""
+    from config import Config
+
     llm, search._llm_service = search._llm_service, NoHyde()
     try:
         ranks, scores, off_topic = [], {}, {}
@@ -196,13 +197,13 @@ def retrieval_report(search: Any, cases: list[dict[str, Any]], limit: int) -> di
             off_topic[item["question"]] = chunks[0]["rerank_score"] if chunks else None
     finally:
         search._llm_service = llm
-    return {**ranking_scores(ranks), "gate_threshold": GATE_THRESHOLD,
+    return {**ranking_scores(ranks), "gate_threshold": Config.MIN_RERANK_SCORE,
             "answerable_top_scores": scores, "unanswerable_top_scores": off_topic}
 
 
 def ask(search: Any, llm: Any, item: dict[str, Any], limit: int, last_reply: Callable[[], str]) -> dict[str, Any]:
     """One question through the app's own search and answer path. A timeout is recorded, not raised."""
-    from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, UNVERIFIED_CITATIONS_ANSWER, LLMServiceError
+    from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, NOT_FOUND_ANSWER, UNVERIFIED_CITATIONS_ANSWER, LLMServiceError
 
     started = time.monotonic()
     chunks: list[dict[str, Any]] = []
@@ -214,9 +215,9 @@ def ask(search: Any, llm: Any, item: dict[str, Any], limit: int, last_reply: Cal
             # What would the model say if the confidence gate let this question through?
             passed = [{**chunk, "rerank_score": 0.0} for chunk in chunks]
             without_gate, _ = llm.generate_answer(item["question"], passed)
-        if UNVERIFIED_CITATIONS_ANSWER in (answer, without_gate):
+        if {answer, without_gate} & {NOT_FOUND_ANSWER, UNVERIFIED_CITATIONS_ANSWER}:
             discarded = last_reply()
-            without_gate = None if without_gate is None else f"discarded: {discarded}"
+            without_gate = None if without_gate is None else f"model replied: {discarded}"
     except LLMServiceError as exc:
         error = str(exc)
     return {
@@ -314,7 +315,7 @@ def compact(rows: list[dict[str, Any]]) -> str:
         if row.get("without_gate"):
             text = f"without the gate: {row['without_gate'][:150]}"
         elif row.get("discarded"):
-            text = f"discarded for its citations: {row['discarded'][:200]}"
+            text = f"model replied: {row['discarded'][:200]}"
         return f"{verdict(row)} | {score} | {row['seconds']}s | {row['question']} | {text}"
 
     return "\n".join(line(row) for row in rows)

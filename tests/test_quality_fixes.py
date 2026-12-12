@@ -7,7 +7,7 @@ import pytest
 
 from config import Config
 from src.ingestion.parsers import ExcelCSVParser, redact_pii
-from src.retrieval.llm import LLMService
+from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, NOT_FOUND_ANSWER, UNVERIFIED_CITATIONS_ANSWER, LLMService
 from src.retrieval.search import can_reuse_answer
 
 
@@ -121,3 +121,22 @@ def test_f036_prompt_that_is_too_long_drops_the_weakest_chunks(monkeypatch):
 )
 def test_f037_cache_never_mixes_up_similar_questions(question, cached, distance, expected):
     assert can_reuse_answer(question, cached, distance) is expected
+
+
+CHUNK = {"filename": "policy.md", "text": "A medical certificate is required after 3 days.", "rerank_score": -6.53}
+
+
+def test_f038_weakly_scored_chunk_still_reaches_the_llm(monkeypatch):
+    service = LLMService()
+    monkeypatch.setattr(service, "generate", lambda *_: "After 3 days. [Source: policy.md]")
+
+    assert service.generate_answer("When do I need a doctor's note?", [CHUNK])[1] == ["policy.md"]
+    refused, citations = service.generate_answer("Who won the cup?", [{**CHUNK, "rerank_score": -9.6}])
+    assert refused == LOW_CONFIDENCE_ANSWER and citations == []
+
+
+def test_f038_not_found_is_reported_as_not_found_without_the_uncited_rest():
+    reply = f"{NOT_FOUND_ANSWER} However, the target is 9M."
+
+    assert LLMService._validate_citations(reply, {"policy.md"}) == (NOT_FOUND_ANSWER, [])
+    assert LLMService._validate_citations("The target is 9M.", {"policy.md"}) == (UNVERIFIED_CITATIONS_ANSWER, [])

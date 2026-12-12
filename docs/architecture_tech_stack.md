@@ -184,7 +184,7 @@ sequenceDiagram
         API->>LLM: HyDE hypothetical answer
         API->>Qdrant: dense + sparse prefetch, RRF, filter (workspace, groups, is_active)
         API->>Rerank: score candidates
-        alt reranking failed or top score < -3.0
+        alt reranking failed or top score < MIN_RERANK_SCORE (-8.0)
             API-->>User: "not enough confident context" (no LLM call)
         else
             API->>LLM: grounded prompt with untrusted_content blocks (async)

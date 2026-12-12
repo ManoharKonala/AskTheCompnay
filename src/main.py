@@ -36,7 +36,7 @@ from src.db.models import DEFAULT_WORKSPACE_ID, AdminEvent, AuditLog, FailedInge
 from src.ingestion.parsers import redact_pii, validate_allowed_groups
 from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
 from src.observability import flush_tracing
-from src.retrieval.llm import LLMService, LLMServiceError
+from src.retrieval.llm import NOT_FOUND_ANSWER, LLMService, LLMServiceError
 from src.retrieval.search import SearchService
 
 # ==========================================
@@ -856,7 +856,7 @@ async def query_rag(
         ) from exc
 
     # 4. Cache Response in Redis only when retrieval succeeded and answer was not refused
-    if retrieved_chunks and citations and retrieved_chunks[0].get("rerank_score", 0.0) >= -3.0:
+    if retrieved_chunks and citations and NOT_FOUND_ANSWER not in answer:
         effective_groups = sorted(set(user_groups) | {"Public"})
         await run_in_threadpool(
             search.semantic_cache_set, query_text, answer, effective_groups, workspace_id=workspace_id

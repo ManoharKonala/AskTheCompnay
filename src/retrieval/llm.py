@@ -14,6 +14,7 @@ UNVERIFIED_CITATIONS_ANSWER = (
     "I could not verify supporting citations in the authorized company documents to answer this question."
 )
 LOW_CONFIDENCE_ANSWER = "I don't have enough confident context to answer this question accurately."
+NOT_FOUND_ANSWER = "I could not find the answer in the available company documents."
 LLM_TIMEOUT_SECONDS = 60.0
 # Room kept in the context window for the system prompt, the question and the answer.
 RESERVED_TOKENS = 1024
@@ -140,7 +141,7 @@ class LLMService:
         # Confidence Gate: fail closed when reranker was unavailable or score is missing/below threshold
         top_chunk = retrieved_chunks[0]
         top_score = top_chunk.get("rerank_score")
-        if top_chunk.get("reranked") is False or top_score is None or float(top_score) < -3.0:
+        if top_chunk.get("reranked") is False or top_score is None or float(top_score) < Config.MIN_RERANK_SCORE:
             return LOW_CONFIDENCE_ANSWER, []
         return None
 
@@ -177,8 +178,9 @@ class LLMService:
             "2. For EVERY claim or fact you present, you MUST cite the source document "
             "using the exact format: [Source: filename].\n"
             "3. Do NOT make up any citations. Only cite filenames listed in the document source attributes.\n"
-            "4. If the context does not contain the answer, state: "
-            "'I could not find the answer in the available company documents.'\n"
+            "4. First check whether the documents answer the question, even in different words or only in part. "
+            "If they do, answer directly and do not say that the answer is missing. If they do not, reply with "
+            f"exactly this sentence and nothing else: {NOT_FOUND_ANSWER}\n"
             "5. Keep your answer professional, concise, and factual."
         )
 
@@ -215,6 +217,9 @@ class LLMService:
 
         # Strict grounding refusal when no valid citations support the answer
         if not valid_citations:
+            if NOT_FOUND_ANSWER.lower().rstrip(".") in raw_answer.lower():
+                # Nothing else in an uncited reply is shown, but "not found" is an honest answer.
+                return NOT_FOUND_ANSWER, []
             return UNVERIFIED_CITATIONS_ANSWER, []
 
         # Clean up any double spaces resulting from removals

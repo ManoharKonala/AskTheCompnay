@@ -117,7 +117,7 @@ count. Very long sections are not split further today.
 ### D. Grounding guardrails
 
 1. **Confidence gate (before generation).** If reranking failed, or the top chunk's raw
-   cross-encoder score is below −3.0, the system answers "I don't have enough confident context…"
+   cross-encoder score is below `MIN_RERANK_SCORE` (default −8.0), the system answers "I don't have enough confident context…"
    without calling the LLM. With no chunks at all it says no authorised information was found.
 2. **Prompt isolation.** Retrieved text is wrapped in `<untrusted_content>` blocks and the system
    prompt forbids following instructions found inside them.

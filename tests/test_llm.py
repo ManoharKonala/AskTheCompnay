@@ -1,11 +1,12 @@
+from config import Config
 from src.retrieval.llm import LLMService
 
 
 def test_confidence_gate(mocker):
     service = LLMService()
 
-    # Rerank score is too low (-3.5 < -3.0)
-    retrieved_chunks = [{"text": "foo", "rerank_score": -3.5}]
+    # Rerank score is below MIN_RERANK_SCORE
+    retrieved_chunks = [{"text": "foo", "rerank_score": Config.MIN_RERANK_SCORE - 0.5}]
 
     answer, citations = service.generate_answer("query", retrieved_chunks)
 
@@ -44,7 +45,6 @@ def test_llm_service_raises_typed_error_on_outage(mocker, monkeypatch):
     import httpx
     import pytest
 
-    from config import Config
     from src.retrieval.llm import LLMServiceError
 
     mocker.patch("httpx.Client.post", side_effect=httpx.ConnectError("connection refused"))
