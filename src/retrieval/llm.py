@@ -178,8 +178,9 @@ class LLMService:
             "2. For EVERY claim or fact you present, you MUST cite the source document "
             "using the exact format: [Source: filename].\n"
             "3. Do NOT make up any citations. Only cite filenames listed in the document source attributes.\n"
-            "4. If the context does not contain the answer, state: "
-            f"'{NOT_FOUND_ANSWER}'\n"
+            "4. First check whether the documents answer the question, even in different words or only in part. "
+            "If they do, answer directly and do not say that the answer is missing. If they do not, reply with "
+            f"exactly this sentence and nothing else: {NOT_FOUND_ANSWER}\n"
             "5. Keep your answer professional, concise, and factual."
         )
 
