@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any
 
 try:
@@ -26,6 +27,18 @@ def build_acl_filter(user_groups: list[str], workspace_id: int) -> rest.Filter:
             rest.FieldCondition(key="is_active", match=rest.MatchValue(value=True)),
         ]
     )
+
+
+def can_reuse_answer(question: str, cached_question: str, distance: float) -> bool:
+    """True when a cached answer also fits this question.
+
+    Embeddings barely separate "Q3 target" from "Q4 target", so besides being close, both questions
+    must name the same numbers and codes (Q3, L2, 2026).
+    """
+    def codes(text: str) -> set[str]:
+        return {word for word in re.findall(r"\w+", text.lower()) if any(ch.isdigit() for ch in word)}
+
+    return distance < Config.SEMANTIC_CACHE_MAX_DISTANCE and codes(question) == codes(cached_question)
 
 
 class SearchService:
@@ -109,7 +122,7 @@ class SearchService:
             query = self.VectorQuery(
                 vector=dense_vector,
                 vector_field_name="query_vector",
-                return_fields=["response_text", "allowed_groups", "workspace_id", "vector_distance"],
+                return_fields=["query_text", "response_text", "allowed_groups", "workspace_id", "vector_distance"],
                 num_results=20,
                 dialect=2
             )
@@ -122,7 +135,7 @@ class SearchService:
 
             for candidate in results:
                 distance = float(candidate.get("vector_distance", 1.0))
-                if distance >= 0.15:
+                if not can_reuse_answer(query_text, candidate.get("query_text") or "", distance):
                     continue
                 # Never serve an answer cached for another workspace (or for no workspace).
                 if str(candidate.get("workspace_id", "")) != str(workspace_id):

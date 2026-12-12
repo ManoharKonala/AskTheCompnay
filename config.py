@@ -46,6 +46,8 @@ class Config:
     DATABASE_URL = f"postgresql+pg8000://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
 
     REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+    # A cached answer is reused only for questions closer than this (cosine distance of BGE-M3 vectors).
+    SEMANTIC_CACHE_MAX_DISTANCE = float(os.getenv("SEMANTIC_CACHE_MAX_DISTANCE", "0.06"))
 
     MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
     MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "")

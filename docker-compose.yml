@@ -61,7 +61,8 @@ services:
     restart: always
 
   redis:
-    image: redis:7.4.1-alpine
+    # Redis 8 ships the search module that the semantic cache needs; redis:7 does not.
+    image: redis:8.2.13-alpine
     ports:
       - "6379:6379"
     volumes:

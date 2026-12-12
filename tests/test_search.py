@@ -62,10 +62,11 @@ def test_semantic_cache_logic(mocker):
 
     # Mock cache hit derived from HR + Public chunks (user must satisfy ALL groups)
     service.redisvl_index.query.return_value = [{
+        "query_text": "query",
         "response_text": "cached response",
         "allowed_groups": "HR,Public",
         "workspace_id": "1",  # entries are cached per workspace
-        "vector_distance": 0.1 # Below the 0.15 threshold
+        "vector_distance": 0.05  # Below SEMANTIC_CACHE_MAX_DISTANCE
     }]
 
     # If user has HR (which implicitly includes Public), it may hit
@@ -81,7 +82,7 @@ def test_semantic_cache_logic(mocker):
         "response_text": "multi-group secret",
         "allowed_groups": "HR,Engineering",
         "workspace_id": "1",  # entries are cached per workspace
-        "vector_distance": 0.1
+        "vector_distance": 0.05
     }]
     assert service.semantic_cache_lookup("query", ["Engineering"]) is None
     assert service.semantic_cache_lookup("query", ["HR", "Engineering"]) == "multi-group secret"
@@ -91,7 +92,7 @@ def test_semantic_cache_logic(mocker):
         "response_text": "untagged response",
         "allowed_groups": "",
         "workspace_id": "1",  # entries are cached per workspace
-        "vector_distance": 0.1
+        "vector_distance": 0.05
     }]
     assert service.semantic_cache_lookup("query", ["Public"]) is None
 
@@ -100,7 +101,7 @@ def test_semantic_cache_logic(mocker):
         "response_text": "secret cached response",
         "allowed_groups": "Management",
         "workspace_id": "1",  # entries are cached per workspace
-        "vector_distance": 0.1
+        "vector_distance": 0.05
     }]
 
     # HR user cannot see Management cache
@@ -121,7 +122,7 @@ def test_semantic_cache_logic(mocker):
             "response_text": "public answer",
             "allowed_groups": "Public",
             "workspace_id": "1",  # entries are cached per workspace
-            "vector_distance": 0.10,
+            "vector_distance": 0.055,
         },
     ]
     assert service.semantic_cache_lookup("query", ["Public"]) == "public answer"
