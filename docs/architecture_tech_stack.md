@@ -83,7 +83,7 @@ All from `docker-compose.yml`; images are pinned.
 | `streamlit` | same API image | 8501 | Streamlit console (`src/app.py`) |
 | `postgres` | postgres:15.10-alpine | 5432 | users, workspaces, documents, audit, DLQ, admin events |
 | `qdrant` | qdrant/qdrant:v1.15.4 | 6333, 6334 | dense + sparse vectors with ACL payloads |
-| `redis` | redis:7.4.1-alpine | 6379 | Celery broker, semantic cache, MinHash LSH (db 0); Langfuse queues (db 2) |
+| `redis` | redis:8.2.13-alpine | 6379 | Celery broker, semantic cache, MinHash LSH (db 0); Langfuse queues (db 2) |
 | `minio` | minio/minio:RELEASE.2025-02-18T16-25-55Z | 9000, 9001 | uploaded originals (`documents`), Langfuse events (`langfuse`) |
 | `ollama` | ollama/ollama:0.5.12 | 11434 | local LLM (default `llama3.1:8b`) |
 | `keycloak` | quay.io/keycloak/keycloak:24.0.5 | 8080 | optional OIDC IdP (dev mode) |
@@ -177,7 +177,7 @@ sequenceDiagram
 
     User->>API: question (cookie or Bearer token)
     API->>API: verify token → user, groups, workspace
-    API->>Cache: nearest cached question (distance < 0.15, same workspace, groups covered)
+    API->>Cache: nearest cached question (distance < 0.06, same numbers and codes, same workspace, groups covered)
     alt hit
         Cache-->>API: answer
     else miss
@@ -280,6 +280,6 @@ placeholders. Groups that matter most:
 | Secrets (required) | `JWT_SECRET`, `POSTGRES_PASSWORD`, `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`, `BOOTSTRAP_ADMIN_USER` / `BOOTSTRAP_ADMIN_PASSWORD`, Langfuse and Keycloak secrets |
 | Auth | `AUTH_MODE`, `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_AUDIENCE`, `OIDC_GROUP_CLAIMS`, `OIDC_ALLOWED_GROUPS`, `OIDC_ALLOWED_EMAIL_DOMAINS`, `COOKIE_SECURE`, `CORS_ORIGINS` |
 | Tenancy and audit | `DEFAULT_WORKSPACE`, `ALLOWED_ACL_GROUPS`, `AUDIT_RETENTION_DAYS` |
-| Inference | `INFERENCE_BACKEND`, `MODEL_NAME`, `OLLAMA_HOST`, `VLLM_API_URL`, `VLLM_API_KEY` |
+| Inference | `INFERENCE_BACKEND`, `MODEL_NAME`, `LLM_CONTEXT_TOKENS`, `OLLAMA_HOST`, `VLLM_API_URL`, `VLLM_API_KEY` |
 | Ingestion | `MAX_UPLOAD_SIZE_MB`, `EMBEDDING_BATCH_SIZE` |
 | Frontend build | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_AUTH_MODE`, `NEXT_PUBLIC_OIDC_ISSUER_URL`, `NEXT_PUBLIC_OIDC_CLIENT_ID` |

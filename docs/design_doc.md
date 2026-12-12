@@ -42,7 +42,7 @@ graph TD
     J --> M[("PostgreSQL: documents (versioned), document_chunks")]
     C -.->|3 retries exhausted| N[("failed_ingestions (DLQ)")]
 
-    Q["POST /query"] --> R{"Semantic cache: same workspace, groups covered, distance < 0.15"}
+    Q["POST /query"] --> R{"Semantic cache: same workspace, groups covered, distance < 0.06, same numbers"}
     R -->|hit| S["Answer + audit log"]
     R -->|miss| T["HyDE: LLM writes a hypothetical answer"]
     T --> U["Qdrant: dense + sparse prefetch, RRF, ACL + workspace + is_active filter"]
@@ -154,7 +154,7 @@ count. Very long sections are not split further today.
 
 ### H. Semantic cache
 
-- Key: the BGE-M3 dense vector of the question. A hit needs cosine distance < 0.15, the same
+- Key: the BGE-M3 dense vector of the question. A hit needs cosine distance < 0.06 (`SEMANTIC_CACHE_MAX_DISTANCE`), the same numbers and codes in both questions (Q3, L2), the same
   workspace, and a cached answer whose source groups are all within the caller's groups.
 - Entries expire after one hour.
 - **Invalidation:** when a new version of any document is ingested, every `cache:*` entry is
