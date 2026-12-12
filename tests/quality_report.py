@@ -24,7 +24,6 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DISTRACTORS = ("README.md", "docs/design_doc.md", "docs/architecture_tech_stack.md")
 POLICY, SALARY = "sample_policy.md", "employee_salary_bands.csv"
 SLACK, HANDBOOK = "slack_export.json", "employee_handbook.pdf"
-CACHE_DISTANCE = 0.15  # SearchService.semantic_cache_lookup serves a cached answer below this
 SEED_FILES = (("confluence", POLICY, "confluence"), ("excel", SALARY, "excel"),
               ("slack", SLACK, "slack"), ("pdfs", HANDBOOK, "pdf"))
 GATE_THRESHOLD = -3.0  # LLMService._gate refuses below this reranker score
@@ -69,6 +68,8 @@ CACHE_PAIRS = [
     ("What is the salary range at band L1?", "What is the salary range at band L2?", False),
     ("What is the minimum salary for an Engineering Manager?",
      "What is the maximum salary for an Engineering Manager?", False),
+    ("Can a manager approve additional days of unpaid leave for a full-time employee this year?",
+     "Can a manager approve additional days of paid leave for a full-time employee this year?", False),
 ]
 
 
@@ -158,6 +159,8 @@ def embedding_report(model: Any, chunks: list[dict[str, Any]], cases: list[dict[
 
 def cache_report(search: Any) -> dict[str, Any]:
     """Does the semantic cache work on this Redis, and does its threshold separate different questions?"""
+    from src.retrieval.search import can_reuse_answer
+
     question, answer = "quality report cache probe", "cached probe answer"
     search.semantic_cache_set(question, answer, ["Public"])
     works = search.semantic_cache_lookup(question, ["Public"]) == answer
@@ -166,7 +169,7 @@ def cache_report(search: Any) -> dict[str, Any]:
         vectors = search.pipeline.model.encode([first, second], return_dense=True)["dense_vecs"]
         distance = 1 - float(vectors[0] @ vectors[1])
         pairs.append({"first": first, "second": second, "distance": round(distance, 3),
-                      "same_answer": same, "served_from_cache": distance < CACHE_DISTANCE})
+                      "same_answer": same, "served_from_cache": can_reuse_answer(second, first, distance)})
     wrong = sum(p["served_from_cache"] and not p["same_answer"] for p in pairs)
     return {"works_on_this_redis": works, "wrong_answers_served": wrong, "pairs": pairs}
 
