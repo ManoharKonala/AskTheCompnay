@@ -6,8 +6,9 @@ ranking to mean anything). Use a throwaway database: the script writes documents
 
     python -m tests.quality_report --json quality.json
 
-Exits 1 on an ACL leak, or when a labelled fact is not in any ingested chunk (which would make the
-scores meaningless). Low quality scores are reported, not failed. The offline checks are in
+Exits 1 on an ACL leak, when a file cannot be ingested (its questions are skipped), or when a labelled
+fact is not in any ingested chunk (which would make the scores meaningless).
+Low quality scores are reported, not failed. The offline checks are in
 tests/test_quality_report.py. tests/evaluation.py is the RAGAS counterpart.
 """
 import argparse
@@ -15,6 +16,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -23,6 +25,8 @@ DISTRACTORS = ("README.md", "docs/design_doc.md", "docs/architecture_tech_stack.
 POLICY, SALARY = "sample_policy.md", "employee_salary_bands.csv"
 SLACK, HANDBOOK = "slack_export.json", "employee_handbook.pdf"
 CACHE_DISTANCE = 0.15  # SearchService.semantic_cache_lookup serves a cached answer below this
+SEED_FILES = (("confluence", POLICY, "confluence"), ("excel", SALARY, "excel"),
+              ("slack", SLACK, "slack"), ("pdfs", HANDBOOK, "pdf"))
 GATE_THRESHOLD = -3.0  # LLMService._gate refuses below this reranker score
 
 
@@ -183,9 +187,9 @@ def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, An
     }
 
 
-def pipeline_report(search: Any, llm: Any, limit: int) -> dict[str, Any]:
+def pipeline_report(search: Any, llm: Any, limit: int, cases: list[dict[str, Any]]) -> dict[str, Any]:
     ranks, answerable, unanswerable = [], [], []
-    for item in ANSWERABLE:
+    for item in cases:
         row = ask(search, llm, item, limit)
         row["rank"] = rank_of_relevant(row.pop("chunks"), item)
         row["correct"] = not row["refused"] and has_facts(row["answer"], item["facts"])
@@ -212,22 +216,43 @@ def pipeline_report(search: Any, llm: Any, limit: int) -> dict[str, Any]:
     }
 
 
-def ingest(pipeline: Any) -> list[dict[str, Any]]:
-    """Ingests seed corpus and distractors; returns the active chunks as stored."""
-    from src.db.connection import SessionLocal
-    from src.db.models import Document, DocumentChunk
+def ingest(pipeline: Any, scratch: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Ingests seed corpus and distractors. Returns the stored active chunks, and the error per failed file."""
+    import pandas as pd
 
-    pipeline.run_ingestion(os.path.join(PROJECT_ROOT, "data", "seed"))
+    from src.db.connection import SessionLocal, init_dbs
+    from src.db.models import Document, DocumentChunk
+    from src.ingestion.pipeline import SEED_FILE_ACLS
+
+    seed = os.path.join(PROJECT_ROOT, "data", "seed")
+    files = [(os.path.join(seed, folder, name), source_type, SEED_FILE_ACLS[name])
+             for folder, name, source_type in SEED_FILES]
+    files += [(os.path.join(PROJECT_ROOT, path), "confluence", ["Public"]) for path in DISTRACTORS]
+
+    init_dbs()
+    failures: dict[str, str] = {}
     with SessionLocal() as db:
-        for path in DISTRACTORS:
-            pipeline.ingest_file(db, os.path.join(PROJECT_ROOT, path), "confluence", allowed_groups=["Public"])
+        for path, source_type, groups in files:
+            try:
+                pipeline.ingest_file(db, path, source_type, allowed_groups=groups)
+            except Exception as exc:
+                db.rollback()
+                failures[os.path.basename(path)] = f"{type(exc).__name__}: {exc}"
+        # Uploads also accept .xlsx; parse only, since the content duplicates the CSV.
+        workbook = os.path.join(scratch, "salary_bands.xlsx")
+        pd.read_csv(os.path.join(seed, "excel", SALARY)).to_excel(workbook, index=False)
+        try:
+            pipeline.parsers["excel"].parse(workbook, allowed_groups=["HR"])
+        except Exception as exc:
+            failures["salary_bands.xlsx"] = f"{type(exc).__name__}: {exc}"
         rows = (
             db.query(DocumentChunk, Document.filename)
             .join(Document, DocumentChunk.document_id == Document.id)
             .filter(Document.is_active == 1)
             .all()
         )
-        return [{"filename": name, "text": c.text_content, "allowed_groups": c.allowed_groups} for c, name in rows]
+        chunks = [{"filename": name, "text": c.text_content, "allowed_groups": c.allowed_groups} for c, name in rows]
+    return chunks, failures
 
 
 def annotate(title: str, body: Any, level: str = "notice") -> None:
@@ -259,20 +284,24 @@ def main(argv: list[str] | None = None) -> int:
         annotate("Reranker", "BGE-Reranker did not load, so every answer would be refused.", "error")
         return 1
 
-    chunks = ingest(search.pipeline)
+    with tempfile.TemporaryDirectory() as scratch:
+        chunks, failures = ingest(search.pipeline, scratch)
+    if failures:
+        annotate("Files that cannot be ingested", failures, "error")
+    cases = [c for c in ANSWERABLE if c["source"] not in failures]
     seed = [c for c in chunks if c["filename"] in (POLICY, SALARY, SLACK, HANDBOOK)]
     annotate("Corpus", {"chunks": len(chunks), "seed_chunks": [f"{c['filename']}: {c['text']}" for c in seed]})
-    missing = missing_evidence(chunks, ANSWERABLE)
+    missing = missing_evidence(chunks, cases)
     if missing:
         annotate("Facts lost during ingestion", missing, "error")
         return 1
 
-    report: dict[str, Any] = {"model": Config.MODEL_NAME, "chunks": len(chunks)}
-    report["embedding"] = embedding_report(search.pipeline.model, chunks, ANSWERABLE)
+    report: dict[str, Any] = {"model": Config.MODEL_NAME, "chunks": len(chunks), "ingestion_failures": failures}
+    report["embedding"] = embedding_report(search.pipeline.model, chunks, cases)
     annotate("Embedding", report["embedding"])
     report["semantic_cache"] = cache_report(search)
     annotate("Semantic cache", report["semantic_cache"])
-    report.update(pipeline_report(search, llm, args.limit))
+    report.update(pipeline_report(search, llm, args.limit, cases))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
@@ -289,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     if report["acl_leaks"]:
         annotate("ACL leaks", report["acl_leaks"], "error")
         return 1
-    return 0
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

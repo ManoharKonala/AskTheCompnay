@@ -60,7 +60,7 @@ def test_pipeline_report_flags_forbidden_sources():
         def generate_answer(self, question, chunks):
             return LOW_CONFIDENCE_ANSWER, []
 
-    report = qr.pipeline_report(Search(), LLM(), limit=5)
+    report = qr.pipeline_report(Search(), LLM(), limit=5, cases=qr.ANSWERABLE)
 
     assert any("engineering salary bands" in leak for leak in report["acl_leaks"])
     assert report["answers"]["wrongly_refused"] == f"{len(qr.ANSWERABLE)}/{len(qr.ANSWERABLE)}"
