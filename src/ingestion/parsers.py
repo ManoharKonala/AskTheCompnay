@@ -1,13 +1,17 @@
+import csv
+import io
 import json
 import logging
 import os
 import re
 from typing import Any
 
+import pandas as pd
 import spacy
 from presidio_analyzer import AnalyzerEngine
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_anonymizer import AnonymizerEngine
+from presidio_anonymizer.entities import RecognizerResult as AnonymizerSpan
 from unstructured.chunking.title import chunk_by_title
 from unstructured.partition.auto import partition
 
@@ -83,6 +87,8 @@ def init_presidio(
     return _analyzer, _anonymizer
 
 
+TABLE_CHUNK_CHARS = 1000
+
 PII_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"]
 
 
@@ -90,9 +96,46 @@ def redact_pii(text: str) -> str:
     """Replaces PII with entity placeholders such as <EMAIL_ADDRESS>; fails closed without Presidio."""
     if not text:
         return text
-    analyzer, anonymizer = init_presidio()
-    results: list[Any] = analyzer.analyze(text=text, entities=PII_ENTITIES, language="en")
-    return anonymizer.anonymize(text=text, analyzer_results=results).text
+    return _mask(text, _find_pii(text))
+
+
+def _find_pii(text: str) -> list[AnonymizerSpan]:
+    """PII spans in the text. Codes and amounts (M1, 140000) are cut out of PERSON spans."""
+    analyzer, _ = init_presidio()
+    spans = []
+    for found in analyzer.analyze(text=text, entities=PII_ENTITIES, language="en"):
+        if found.entity_type != "PERSON":
+            spans.append(AnonymizerSpan(found.entity_type, found.start, found.end, found.score))
+            continue
+        for part in re.finditer(r"[^\s,;|]+(?:\s+[^\s,;|]+)*", _blank_codes(text[found.start:found.end])):
+            spans.append(AnonymizerSpan("PERSON", found.start + part.start(), found.start + part.end(), found.score))
+    return spans
+
+
+def _blank_codes(text: str) -> str:
+    """Overwrites codes and amounts with commas, keeping every offset. Longer words (jsmith42) may be names."""
+    def blank(match: re.Match[str]) -> str:
+        word = match.group()
+        is_code = any(ch.isdigit() for ch in word) and sum(ch.isalpha() for ch in word) < 3
+        return "," * len(word) if is_code else word
+
+    return re.sub(r"\w+", blank, text)
+
+
+def _mask(text: str, spans: list[AnonymizerSpan]) -> str:
+    _, anonymizer = init_presidio()
+    return anonymizer.anonymize(text=text, analyzer_results=spans).text
+
+
+def redact_cell(header: str, value: str) -> str:
+    """Redacts one table cell. It is checked alone and behind its column name, which helps with short names."""
+    prefix = f"{header}: "
+    spans = _find_pii(value)
+    for span in _find_pii(prefix + value):
+        start, end = max(span.start - len(prefix), 0), span.end - len(prefix)
+        if end > start:
+            spans.append(AnonymizerSpan(span.entity_type, start, end, span.score))
+    return _mask(value, spans)
 
 
 class BaseParser:
@@ -190,27 +233,61 @@ class SlackParser(BaseParser):
         return chunks
 
 
+def read_tables(filepath: str) -> dict[str, pd.DataFrame]:
+    """Sheets of a workbook, or the single table of a CSV file, with every cell as text."""
+    if filepath.lower().endswith(".xlsx"):
+        return pd.read_excel(filepath, sheet_name=None, dtype=str, keep_default_na=False, engine="openpyxl")
+    with open(filepath, "rb") as f:
+        raw = f.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")
+    try:
+        separator = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
+    except csv.Error:  # a single column has no separator to find
+        separator = ","
+    return {"": pd.read_csv(io.StringIO(text), sep=separator, dtype=str, keep_default_na=False)}
+
+
 class ExcelCSVParser(BaseParser):
+    """One line per row, each value behind its column name, so a chunk makes sense on its own."""
+
     def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         try:
-            elements = partition(filename=filepath)
-            chunks_elements = chunk_by_title(elements)
+            tables = read_tables(filepath)
         except Exception as e:
-            logger.error(f"Unstructured parsing failed for {filepath}: {e}")
+            logger.error(f"Table parsing failed for {filepath}: {e}")
             raise
 
-        chunks = []
-        for idx, chunk in enumerate(chunks_elements):
-            text = str(chunk)
-            redacted_text = self.redact_pii(text)
-            chunks.append({
-                "text_content": f"Table: {os.path.basename(filepath)} - Chunk {idx}\n\n{redacted_text}",
-                "chunk_index": idx,
-                "allowed_groups": list(validated_groups),
-            })
-
+        chunks: list[dict[str, Any]] = []
+        for sheet, table in tables.items():
+            title = f"Table: {os.path.basename(filepath)}" + (f" - Sheet: {self.redact_pii(sheet)}" if sheet else "")
+            # A file without a header row has data in its first line, so column names are redacted too.
+            names = [self.redact_pii(str(column)) for column in table.columns]
+            lines: list[str] = []
+            for row in table.itertuples(index=False):
+                cells = [
+                    f"{name}: {redact_cell(name, str(value).strip())}"
+                    for name, value in zip(names, row, strict=True)
+                    if str(value).strip()
+                ]
+                if not cells:
+                    continue
+                line = "; ".join(cells)
+                if lines and sum(map(len, lines)) + len(line) > TABLE_CHUNK_CHARS:
+                    chunks.append(self._chunk(title, lines, len(chunks), validated_groups))
+                    lines = []
+                lines.append(line)
+            if lines:
+                chunks.append(self._chunk(title, lines, len(chunks), validated_groups))
         return chunks
+
+    @staticmethod
+    def _chunk(title: str, lines: list[str], index: int, groups: list[str]) -> dict[str, Any]:
+        text = f"{title} - Chunk {index}\n\n" + "\n".join(lines)
+        return {"text_content": text, "chunk_index": index, "allowed_groups": list(groups)}
 
 
 class PDFParser(BaseParser):
