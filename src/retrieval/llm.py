@@ -15,6 +15,10 @@ UNVERIFIED_CITATIONS_ANSWER = (
 )
 LOW_CONFIDENCE_ANSWER = "I don't have enough confident context to answer this question accurately."
 LLM_TIMEOUT_SECONDS = 60.0
+# Room kept in the context window for the system prompt, the question and the answer.
+RESERVED_TOKENS = 1024
+# Cautious estimate (English averages about 4), so the prompt fits without loading a tokenizer.
+CHARS_PER_TOKEN = 3
 # Errors that mean the backend could not produce an answer (outage, HTTP error, malformed reply).
 _BACKEND_ERRORS = (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError)
 
@@ -61,7 +65,8 @@ class LLMService:
             "system": system_prompt,
             "stream": False,
             "options": {
-                "temperature": 0.0  # Set temperature to 0 for factual consistency
+                "temperature": 0.0,  # Set temperature to 0 for factual consistency
+                "num_ctx": Config.LLM_CONTEXT_TOKENS
             }
         }, {"Content-Type": "application/json"}
 
@@ -145,12 +150,19 @@ class LLMService:
         # 1. Build the context string with explicit prompt-injection delimiters
         context_items = []
         valid_filenames = set()
+        # Chunks are sorted best first: when space runs out, the weakest ones are shortened or dropped.
+        remaining = (Config.LLM_CONTEXT_TOKENS - RESERVED_TOKENS) * CHARS_PER_TOKEN
         for idx, chunk in enumerate(retrieved_chunks):
+            if remaining <= 0:
+                logger.warning(f"Context window full: using {idx} of {len(retrieved_chunks)} chunks")
+                break
+            text = chunk["text"][:remaining]
+            remaining -= len(text)
             filename = chunk["filename"]
             valid_filenames.add(filename)
             context_items.append(
                 f'<document index="{idx + 1}" source="{filename}">\n'
-                f"<untrusted_content>\n{chunk['text']}\n</untrusted_content>\n"
+                f"<untrusted_content>\n{text}\n</untrusted_content>\n"
                 f"</document>"
             )
         context_str = "\n".join(context_items)

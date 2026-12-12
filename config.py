@@ -58,6 +58,9 @@ class Config:
     LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "")
     LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "")
     MODEL_NAME = os.getenv("MODEL_NAME", "llama3.1:8b")
+    # Context window, in tokens. Sent to Ollama, whose own default (2048) silently cuts off longer
+    # prompts; for vLLM it must not exceed the server's --max-model-len.
+    LLM_CONTEXT_TOKENS = max(2048, int(os.getenv("LLM_CONTEXT_TOKENS", "8192")))
 
     # Inference Backend: "ollama" or "vllm"
     INFERENCE_BACKEND = os.getenv("INFERENCE_BACKEND", "ollama").lower()
