@@ -201,18 +201,23 @@ def retrieval_report(search: Any, cases: list[dict[str, Any]], limit: int) -> di
 
 def ask(search: Any, llm: Any, item: dict[str, Any], limit: int) -> dict[str, Any]:
     """One question through the app's own search and answer path. A timeout is recorded, not raised."""
-    from src.retrieval.llm import LLMServiceError
+    from src.retrieval.llm import LOW_CONFIDENCE_ANSWER, LLMServiceError
 
     started = time.monotonic()
     chunks: list[dict[str, Any]] = []
-    answer, citations, error = "", [], None
+    answer, citations, error, without_gate = "", [], None, None
     try:
         chunks = search.search(item["question"], item["groups"], limit=limit)
         answer, citations = llm.generate_answer(item["question"], chunks)
+        if answer == LOW_CONFIDENCE_ANSWER and chunks:
+            # What would the model say if the confidence gate let this question through?
+            passed = [{**chunk, "rerank_score": 0.0} for chunk in chunks]
+            without_gate, _ = llm.generate_answer(item["question"], passed)
     except LLMServiceError as exc:
         error = str(exc)
     return {
         "question": item["question"], "answer": answer, "citations": citations, "error": error,
+        "without_gate": without_gate,
         "sources": [c["filename"] for c in chunks],
         "top_score": chunks[0].get("rerank_score") if chunks else None,
         "refused": is_refusal(answer), "leaks": leaked_sources(chunks, item["groups"]),
@@ -289,6 +294,23 @@ def ingest(pipeline: Any, scratch: str) -> tuple[list[dict[str, Any]], dict[str,
     return chunks, failures
 
 
+def compact(rows: list[dict[str, Any]]) -> str:
+    """One short line per question: GitHub cuts an annotation at 4 KB. The JSON file has everything."""
+    def verdict(row: dict[str, Any]) -> str:
+        if row["error"]:
+            return "ERROR"
+        return "refused" if row["refused"] else "correct" if row.get("correct") else "WRONG"
+
+    def line(row: dict[str, Any]) -> str:
+        score = "none" if row["top_score"] is None else round(row["top_score"], 2)
+        text = (row["error"] or row["answer"])[:150]
+        if row.get("without_gate"):
+            text = f"without the gate: {row['without_gate'][:150]}"
+        return f"{verdict(row)} | {score} | {row['seconds']}s | {row['question']} | {text}"
+
+    return "\n".join(line(row) for row in rows)
+
+
 def annotate(title: str, body: Any, level: str = "notice") -> None:
     """Prints a section; on GitHub Actions also as an annotation, readable without opening the log."""
     text = body if isinstance(body, str) else json.dumps(body, indent=1)
@@ -358,8 +380,8 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = ("model", "chunks", "retrieval", "answers", "llm_tokens", "acl_leaks")
     annotate("Summary", {key: report[key] for key in summary})
-    annotate("Answerable questions", report["answerable"])
-    annotate("Unanswerable questions", report["unanswerable"])
+    annotate("Answerable questions", compact(report["answerable"]))
+    annotate("Unanswerable questions", compact(report["unanswerable"]))
     if report["acl_leaks"]:
         annotate("ACL leaks", report["acl_leaks"], "error")
         return 1
