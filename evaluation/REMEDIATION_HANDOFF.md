@@ -253,8 +253,8 @@ Left for the owner:
 ## 8. Live quality check (branch `quality/live-eval`)
 
 `python -m tests.quality_report` runs the real models, Qdrant, PostgreSQL, Redis and Ollama.
-`.github/workflows/quality.yml` runs it on every push to `quality/**` (70 to 115 minutes per model, CPU only).
-11 answerable questions, 6 that must be refused, 45 chunks: a small set, and scores move by about one question between runs.
+`.github/workflows/quality.yml` runs it on every push to `quality/**` (75 to 155 minutes per model, CPU only).
+The table below has 11 answerable questions, 6 that must be refused, 45 chunks: a small set, and scores move by about one question between runs.
 
 | Measured | Before fixes (3B) | 3B, two runs | 8B, two runs | 3B after F-038, two runs | 8B after F-038, two runs |
 |---|---|---|---|---|---|
@@ -267,6 +267,21 @@ Left for the owner:
 The stricter not-found rule in the prompt helps `llama3.1:8b` (the default) and hurts `llama3.2:3b`, which then
 refuses good questions. It is kept for the default; do not deploy the 3B model. Two 8B runs on the same questions the
 fix was made for is not proof: repeat it on a larger, separate set.
+
+After the new chunking (F-040 to F-042), one run per model, with 4 added questions on documents that are easy to
+split badly (79 chunks, the longest 488 tokens):
+
+| Measured | 3B | 8B |
+|---|---|---|
+| Correct answers, original 11 | 6/11 | **11/11** |
+| Correct answers, 4 new | 3/4 | **4/4** |
+| Wrong answers | 0 | 0 |
+| Unanswerable questions refused | 6/6 | 6/6 |
+| Right chunk ranked first | 15/15 | 15/15 |
+| ACL leaks | 0 | 0 |
+
+The old chunking was not run on the 4 new questions, so this does not measure the gain. F-040 stays `PARTIAL` until a
+larger, separate question set compares chunk sizes.
 
 Why the cutoff changed: without the old cutoff, both models refused all five off-topic questions it
 blocked and answered the doctor's note question correctly. That is why the cutoff is now -8.0; it rests on
