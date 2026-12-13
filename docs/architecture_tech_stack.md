@@ -110,7 +110,7 @@ Versions from `requirements.lock` (installed with the CPU PyTorch index) and `fr
 | ORM / migrations | sqlalchemy / alembic | 2.0.23 / 1.20.1 |
 | Queue | celery, redis | 5.4.0, 5.0.1 |
 | Parsing | unstructured (PDF `hi_res` with Tesseract) | 0.27.39 |
-| PII | presidio-analyzer / presidio-anonymizer, spacy | 2.2.366, 3.8.18 |
+| PII | presidio-analyzer / presidio-anonymizer, gliner (names), spacy | 2.2.366, 0.2.30, 3.8.18 |
 | Embeddings / reranker | FlagEmbedding (BGE-M3, BGE-Reranker-v2-m3), transformers, torch (CPU) | 1.4.2, 5.27.0, 2.15.0 |
 | Vector client | qdrant-client | 1.15.0 |
 | Semantic cache | redisvl | 0.26.0 |

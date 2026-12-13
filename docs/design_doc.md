@@ -62,7 +62,7 @@ graph TD
 | API | FastAPI (`src/main.py`), rate limited with slowapi (query 30/min, login 10/min, register 5/min) |
 | Workers | Celery + Redis broker; `celery-beat` for scheduled jobs |
 | Parsing | `unstructured` (PDF hi_res with Tesseract); pandas/openpyxl for CSV/XLSX; own Markdown and Slack parsers |
-| PII | Microsoft Presidio with spaCy: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN` |
+| PII | Microsoft Presidio, with GLiNER for names: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN` |
 | Embeddings | BGE-M3 via FlagEmbedding: 1024-dim dense + lexical (sparse) weights in one pass |
 | Vector store | Qdrant collection `ask_the_company`: default 1024-dim cosine vector + sparse `text-sparse`; payload index on `workspace_id` |
 | Reranker | BGE-Reranker-v2-m3 (cross-encoder, CPU) |
@@ -235,7 +235,7 @@ multi-hop questions).
 | Choice | Reason |
 | :--- | :--- |
 | Filter in the vector store, not after retrieval | The LLM never sees what the user may not see |
-| PII redaction before embedding and before logging | Vectors, prompts and audit logs hold no raw personal data |
+| PII redaction before embedding and before logging | Keeps personal data out of vectors, prompts and audit logs. No filter finds every name: see `tests/privacy_report.py` |
 | Refuse rather than guess | A wrong policy answer costs more than "I don't know" |
 | Unified hybrid search | One model, one index, exact-term recall without BM25 |
 | Async, retried ingestion with a DLQ | Uploads never block queries; failures are visible and recoverable |

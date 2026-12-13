@@ -321,6 +321,25 @@ with 12 questions (`long_scope_only`) were added before the second run; the rule
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
 
+### The privacy filter
+
+`python -m tests.privacy_report` counts names caught against business words hidden by mistake (`tests/privacy_set.py`:
+54 names and 110 words in different kinds of text, half of them held out). Both halves together, on GitHub:
+
+| Name model | Names hidden | Business words kept | Seconds for 1208 texts (CPU) |
+|---|---|---|---|
+| spaCy small (before) | 416/594 | 475/614 | 10 |
+| spaCy large | 537/594 | 505/614 | 11 |
+| dslim/bert-base-NER | 576/594 | 531/614 | 57 |
+| Davlan/bert-base-multilingual-cased-ner-hrl | 578/594 | 563/614 | 61 |
+| urchade/gliner_multi_pii-v1 | 580/594 | 590/614 | 268 |
+| **gliner-community/gliner_medium-v2.5** | **590/594** | **588/614** | 275 |
+
+The last one is now the default (`PII_NAME_MODEL`, Apache 2.0, 834 MB). What it still hides by mistake are mostly
+projects that carry a person's first name (Jasmine, Robin): list those in `PII_NEVER_NAMES`. It is an English and
+European test set in Latin script; names in Hindi, Arabic or Chinese script and lower-case names are not measured.
+Documents stored before this change were filtered by the old model: ingest them again.
+
 Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
 Docker Compose stack (commands in section 7), and the Docker image build with the new lock:
 `docker compose build api`.

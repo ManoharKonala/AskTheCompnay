@@ -14,7 +14,7 @@ What it does today:
   `is_active` flag; every search is filtered on all three, so unauthorised chunks are never retrieved.
 - **Workspaces.** Users, documents, audit logs and failed ingestions belong to a workspace; search,
   the semantic cache and the admin views never cross workspaces.
-- **PII redaction.** Microsoft Presidio redacts names, emails, phone numbers, credit cards and US SSNs
+- **PII redaction.** Microsoft Presidio, with GLiNER for names, redacts names, emails, phone numbers, credit cards and US SSNs
   before text is embedded, and again before questions and answers are written to the audit log.
   Ingestion fails closed if Presidio cannot start.
 - **Hybrid retrieval.** BGE-M3 dense + sparse vectors fused with RRF in Qdrant, HyDE query expansion,
