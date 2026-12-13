@@ -305,14 +305,17 @@ class SearchService:
         try:
             response = require_qdrant(qdrant_client).query_points(
                 collection_name=COLLECTION_NAME,
+                # The filter is also set on each half, so that permissions never depend on how fusion applies it.
                 prefetch=[
                     rest.Prefetch(
                         query=dense_vector,
+                        filter=acl_filter,
                         limit=prefetch_limit
                     ),
                     rest.Prefetch(
                         query=sparse_query,
                         using="text-sparse",
+                        filter=acl_filter,
                         limit=prefetch_limit
                     )
                 ],
