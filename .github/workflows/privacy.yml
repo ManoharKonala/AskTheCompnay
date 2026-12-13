@@ -1,0 +1,66 @@
+name: Privacy filter
+
+# Compares name models on tests/privacy_set.py: names caught against business words hidden by mistake.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["quality/**"]
+    paths:
+      - "tests/privacy_*.py"
+      - ".github/workflows/privacy.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  names:
+    name: Names, ${{ matrix.title }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - title: spaCy
+            finders: en_core_web_sm en_core_web_md en_core_web_lg
+          - title: BERT
+            finders: >-
+              dslim/bert-base-NER
+              Davlan/bert-base-multilingual-cased-ner-hrl
+              Davlan/xlm-roberta-base-ner-hrl
+          - title: GLiNER
+            extra: gliner
+            finders: >-
+              gliner:urchade/gliner_multi_pii-v1
+              gliner:urchade/gliner_multi-v2.1
+              gliner:gliner-community/gliner_medium-v2.5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+          for model in sm md lg; do python -m spacy download en_core_web_$model; done
+          ${{ matrix.extra && format('pip install {0}', matrix.extra) || 'true' }}
+      - name: Run the report
+        run: |
+          set -o pipefail
+          python -W ignore -m tests.privacy_report --finder ${{ matrix.finders }} 2>privacy.log | tee report.txt
+      - name: Show the last log lines on failure
+        if: failure()
+        run: |
+          [ -f privacy.log ] || exit 0
+          text=$(tail -n 30 privacy.log | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=End of the log::$text"
