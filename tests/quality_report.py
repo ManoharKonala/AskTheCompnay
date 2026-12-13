@@ -49,6 +49,37 @@ ANSWERABLE = [
     case("What are the company's core values?", ["Public"], HANDBOOK, "Transparency", "move fast", "transparency"),
 ]
 
+TRAVEL, LEAVE, CHANNEL = "travel_policy.md", "leave_by_country.md", "release_channel.json"
+
+
+def hard_documents() -> dict[str, str]:
+    """Made-up documents that are easy to split badly: a long section, repeated headings, a busy channel."""
+    rules = [f"Rule {i}: employees must submit the request for trip type {i} through the portal before booking, "
+             f"and keep every receipt for {i + 2} months." for i in range(1, 60)]
+    travel = "# Travel Policy\n\n## Expenses\n" + " ".join(rules)
+    travel += "\nThe hotel limit in Mumbai is 9000 rupees per night.\n"
+    text = "Requests go to the line manager two weeks in advance. Unused days expire at the end of March."
+    leave = "".join(f"# {country}\n## Annual Leave\nFull-time employees get {days} days. {text}\n"
+                    for country, days in (("Germany", 30), ("India", 18), ("Japan", 12)))
+    start = 1750000000
+    messages = [{"user": f"U{i % 7}", "ts": str(start + i * 120),
+                 "text": f"Update {i}: ticket {4000 + i} is still open, the customer migration continues."}
+                for i in range(200)]
+    question = {"user": "U1", "ts": str(start + 60), "thread_ts": str(start + 60),
+                "text": "Who approves the release of version 7.2?"}
+    reply = {"user": "U5", "ts": str(start + 20000), "thread_ts": str(start + 60),
+             "text": "The change board does, every Thursday at 16:00."}
+    return {TRAVEL: travel, LEAVE: leave, CHANNEL: json.dumps([*messages, question, reply])}
+
+
+HARD = [
+    case("What is the hotel limit per night in Mumbai?", ["Public"], TRAVEL, "9000 rupees", "9000"),
+    case("How many days of annual leave do employees in India get?", ["Public"], LEAVE, "get 18 days", "18"),
+    case("How many days of annual leave do employees in Japan get?", ["Public"], LEAVE, "get 12 days", "12"),
+    case("Who approves the release of version 7.2, and when?", ["Public"], CHANNEL, "change board",
+         "change board", "thursday"),
+]
+
 # Nothing in the corpus answers these for these callers, so the right answer is a refusal.
 UNANSWERABLE: list[dict[str, Any]] = [
     {"question": "How many weeks of parental leave do employees get?", "groups": ["HR"], "forbidden": []},
@@ -292,6 +323,11 @@ def ingest(pipeline: Any, scratch: str) -> tuple[list[dict[str, Any]], dict[str,
             pipeline.parsers["excel"].parse(workbook, allowed_groups=["HR"])
         except Exception as exc:
             failures["salary_bands.xlsx"] = f"{type(exc).__name__}: {exc}"
+        for name, text in hard_documents().items():
+            path = os.path.join(scratch, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            pipeline.ingest_file(db, path, "slack" if name == CHANNEL else "confluence", allowed_groups=["Public"])
         rows = (
             db.query(DocumentChunk, Document.filename)
             .join(Document, DocumentChunk.document_id == Document.id)
@@ -363,9 +399,11 @@ def main(argv: list[str] | None = None) -> int:
         chunks, failures = ingest(search.pipeline, scratch)
     if failures:
         annotate("Files that cannot be ingested", failures, "error")
-    cases = [c for c in ANSWERABLE if c["source"] not in failures]
+    cases = [c for c in ANSWERABLE + HARD if c["source"] not in failures]
     seed = [c for c in chunks if c["filename"] in (POLICY, SALARY, SLACK, HANDBOOK)]
-    annotate("Corpus", {"chunks": len(chunks), "seed_chunks": [f"{c['filename']}: {c['text']}" for c in seed]})
+    tokens = [len(search.pipeline.model.tokenizer(c["text"])["input_ids"]) for c in chunks]
+    annotate("Corpus", {"chunks": len(chunks), "longest_chunk_tokens": max(tokens),
+                        "seed_chunks": [f"{c['filename']}: {c['text']}" for c in seed]})
     missing = missing_evidence(chunks, cases)
     if missing:
         annotate("Facts lost during ingestion", missing, "error")

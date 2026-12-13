@@ -75,3 +75,11 @@ def test_labels_match_the_seed_files_and_acls(item, project_root):
             text = f.read()
         assert qr.normalise(item["evidence"]) in qr.normalise(text)
         assert qr.has_facts(text, item["facts"])
+
+
+def test_hard_documents_hold_the_labelled_facts():
+    documents = qr.hard_documents()
+
+    for item in qr.HARD:
+        text = documents[item["source"]]
+        assert qr.normalise(item["evidence"]) in qr.normalise(text) and qr.has_facts(text, item["facts"])
