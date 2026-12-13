@@ -1,12 +1,14 @@
 name: Privacy filter
 
-# Compares name models on tests/privacy_set.py: names caught against business words hidden by mistake.
+# The app's own filter on tests/privacy_set.py: names caught against business words hidden by mistake.
 on:
   workflow_dispatch:
   push:
     branches: ["quality/**"]
     paths:
       - "tests/privacy_*.py"
+      - "src/ingestion/names.py"
+      - "src/ingestion/parsers.py"
       - ".github/workflows/privacy.yml"
 
 permissions:
@@ -18,26 +20,9 @@ concurrency:
 
 jobs:
   names:
-    name: Names, ${{ matrix.title }}
+    name: Names, app
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - title: spaCy
-            finders: en_core_web_sm en_core_web_md en_core_web_lg
-          - title: BERT
-            finders: >-
-              dslim/bert-base-NER
-              Davlan/bert-base-multilingual-cased-ner-hrl
-              Davlan/xlm-roberta-base-ner-hrl
-          - title: GLiNER
-            extra: gliner
-            finders: >-
-              gliner:urchade/gliner_multi_pii-v1
-              gliner:urchade/gliner_multi-v2.1
-              gliner:gliner-community/gliner_medium-v2.5
     steps:
       - uses: actions/checkout@v4
       - name: Install system packages
@@ -52,12 +37,11 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
-          for model in sm md lg; do python -m spacy download en_core_web_$model; done
-          ${{ matrix.extra && format('pip install {0}', matrix.extra) || 'true' }}
+          python -m spacy download en_core_web_sm
       - name: Run the report
         run: |
           set -o pipefail
-          python -W ignore -m tests.privacy_report --finder ${{ matrix.finders }} 2>privacy.log | tee report.txt
+          python -W ignore -m tests.privacy_report 2>privacy.log | tee report.txt
       - name: Show the last log lines on failure
         if: failure()
         run: |
