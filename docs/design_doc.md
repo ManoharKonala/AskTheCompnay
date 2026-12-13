@@ -32,11 +32,11 @@ graph TD
     A --> C["Celery ingest_file_task (workspace, groups)"]
     C --> D{"Parser by extension"}
     D -->|.md| E["Split on Markdown headings"]
-    D -->|.json| F["Slack: group messages into threads (gap < 10 min)"]
+    D -->|.json| F["Slack: threads, else gaps of 10 min"]
     D -->|.csv / .xlsx| G["pandas: one line per row, each value with its heading"]
-    D -->|.pdf| H["Unstructured hi_res (layout + Tesseract OCR) + chunk_by_title"]
+    D -->|.pdf| H["Unstructured hi_res (layout + Tesseract OCR)"]
     E & F & G & H --> I["Presidio PII redaction (fail closed)"]
-    I --> J["MinHash LSH (threshold 0.9, 128 perms) within the workspace"]
+    I --> J["Chunks of about 400 tokens, inside sections of up to 2048"]
     J --> K["BGE-M3 dense + sparse"]
     K --> L["Qdrant upsert: allowed_groups, workspace_id, is_active, document_id"]
     J --> M[("PostgreSQL: documents (versioned), document_chunks")]
@@ -63,7 +63,6 @@ graph TD
 | Workers | Celery + Redis broker; `celery-beat` for scheduled jobs |
 | Parsing | `unstructured` (PDF hi_res with Tesseract); pandas/openpyxl for CSV/XLSX; own Markdown and Slack parsers |
 | PII | Microsoft Presidio with spaCy: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN` |
-| Deduplication | `datasketch` MinHash LSH, stored in Redis |
 | Embeddings | BGE-M3 via FlagEmbedding: 1024-dim dense + lexical (sparse) weights in one pass |
 | Vector store | Qdrant collection `ask_the_company`: default 1024-dim cosine vector + sparse `text-sparse`; payload index on `workspace_id` |
 | Reranker | BGE-Reranker-v2-m3 (cross-encoder, CPU) |
@@ -90,17 +89,30 @@ Rank Fusion in one Qdrant call.
 - The model (~2.3 GB) is loaded once per process (`get_embedding_model()`), shared by every pipeline
   and the search service.
 
-### B. Chunking by structure, not by fixed size
+### B. Chunking: search small, read large
 
-| Source | Strategy |
-| :--- | :--- |
-| Markdown / Confluence | One chunk per heading section |
-| Slack export | Messages sorted by timestamp; a gap of 10 minutes or more starts a new thread; one chunk per thread |
-| CSV / Excel | Every sheet is read with pandas; one line per row with each value behind its heading, split at about 1,000 characters |
-| PDF | `unstructured` `hi_res` (layout detection, Tesseract OCR for scans), then `chunk_by_title` |
+A search vector blurs when a chunk covers many topics, while the model needs the text around a match. So
+documents are split twice (`src/ingestion/chunking.py`):
 
-Structure-aware chunks keep a table or a thread intact instead of cutting it at an arbitrary token
-count. Very long sections are not split further today.
+- **Chunks** of about 400 tokens (`CHUNK_TOKENS`) are embedded, searched and reranked. Neighbours in a split
+  section share up to 60 tokens (`CHUNK_OVERLAP_TOKENS`), in whole sentences.
+- **Sections** of up to 2,048 tokens (`SECTION_TOKENS`) are what the model reads. A chunk of a longer section
+  carries it in its Qdrant payload, and the three best sections of a search replace their chunks.
+
+| Source | Split at | Every chunk starts with |
+| :--- | :--- | :--- |
+| Markdown / Confluence | Headings (not `#` lines inside code), then paragraphs, lines, sentences | File and heading path: `hr.md > India > Annual Leave` |
+| Slack export | Threads (`thread_ts`); other messages at gaps of 10 minutes; long ones between messages | Conversation number and date |
+| CSV / Excel | Rows, each value behind its heading. No overlap, and no section: it would only add other rows' figures | File and sheet |
+| PDF | Titles found by `unstructured` `hi_res` (Tesseract OCR for scans); short sections are joined | File, page and title |
+
+A long Markdown table repeats its heading row in every chunk, and a long code block stays fenced. Token counts
+are estimates that err on the high side, and both models read up to 1,024 tokens per chunk, so no text is cut off.
+Documents must be ingested again after a change of size.
+
+**Duplicates.** Nothing is dropped at ingestion. An earlier near-duplicate filter (90% similar) removed policies
+that differ only in a number or a country, and ignored permissions. Exact repeats are now removed from the search
+results, after the permission filter.
 
 ### C. Access control at retrieval time
 
@@ -149,8 +161,8 @@ count. Very long sections are not split further today.
 - A `workspaces` table; users, documents, audit logs, failed ingestions and admin events carry a
   `workspace_id`. Existing data was moved into the `default` workspace by migration 0002.
 - Tokens carry the workspace slug (`ws`); OIDC users land in `DEFAULT_WORKSPACE`.
-- Isolation points: the Qdrant filter, semantic cache entries (tagged and checked), MinHash keys
-  (prefixed `ws<id>|`), document version numbering, and every admin endpoint.
+- Isolation points: the Qdrant filter, semantic cache entries (tagged and checked),
+  document version numbering, and every admin endpoint.
 
 ### H. Semantic cache
 
@@ -167,7 +179,8 @@ count. Very long sections are not split further today.
 
 - Re-uploading the same file name and source type in a workspace creates version N+1 in
   `documents`. The previous version's Qdrant points are marked `is_active: false` (kept, not
-  deleted) and its MinHash keys are evicted, so the new version is not rejected as a duplicate.
+  deleted). Stored uploads have a random prefix, which is not part of the name. Two departments that upload
+  different files under one name in one workspace therefore replace each other: give them distinct names.
 - Qdrant writes and the PostgreSQL commit are compensated: if the commit fails, the new points are
   deleted again.
 - Originals are stored in MinIO as `documents/<uuid>_<filename>`. Old versions are not served
@@ -241,7 +254,6 @@ Not implemented; listed so the rest of this document can be read as fact.
 - **Per-document cache invalidation** instead of clearing the whole semantic cache.
 - **Orchestration frameworks** (LlamaIndex) and hosted parsers (LlamaParse) are not used; parsing
   and retrieval are implemented directly.
-- **Token-based chunk size limits** for very long sections.
 - **OIDC refresh and RP-initiated logout**; workspace mapping from an IdP claim.
 - **Historical-version retrieval** for auditors through the API.
 - **Grafana dashboards** (Prometheus is scraped but no dashboards are provisioned).

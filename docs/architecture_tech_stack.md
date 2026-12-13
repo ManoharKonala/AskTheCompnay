@@ -25,7 +25,7 @@ Two decoupled paths share PostgreSQL, Qdrant and Redis:
 
 | Path | Runs in | Work |
 |:---|:---|:---|
-| Ingestion | `api` (accepts upload) → `celery-worker` | store original, parse, redact, dedupe, embed, index |
+| Ingestion | `api` (accepts upload) → `celery-worker` | store original, parse, redact, chunk, embed, index |
 | Query | `api` | authenticate, cache check, HyDE, hybrid search, rerank, guard, generate, audit |
 
 A large or slow upload never blocks queries: the API only stores the file in MinIO and queues a
@@ -83,7 +83,7 @@ All from `docker-compose.yml`; images are pinned.
 | `streamlit` | same API image | 8501 | Streamlit console (`src/app.py`) |
 | `postgres` | postgres:15.10-alpine | 5432 | users, workspaces, documents, audit, DLQ, admin events |
 | `qdrant` | qdrant/qdrant:v1.15.4 | 6333, 6334 | dense + sparse vectors with ACL payloads |
-| `redis` | redis:8.2.13-alpine | 6379 | Celery broker, semantic cache, MinHash LSH (db 0); Langfuse queues (db 2) |
+| `redis` | redis:8.2.13-alpine | 6379 | Celery broker, semantic cache (db 0); Langfuse queues (db 2) |
 | `minio` | minio/minio:RELEASE.2025-02-18T16-25-55Z | 9000, 9001 | uploaded originals (`documents`), Langfuse events (`langfuse`) |
 | `ollama` | ollama/ollama:0.5.12 | 11434 | local LLM (default `llama3.1:8b`) |
 | `keycloak` | quay.io/keycloak/keycloak:24.0.5 | 8080 | optional OIDC IdP (dev mode) |
@@ -111,7 +111,6 @@ Versions from `requirements.lock` (installed with the CPU PyTorch index) and `fr
 | Queue | celery, redis | 5.4.0, 5.0.1 |
 | Parsing | unstructured (PDF `hi_res` with Tesseract) | 0.27.39 |
 | PII | presidio-analyzer / presidio-anonymizer, spacy | 2.2.366, 3.8.18 |
-| Dedup | datasketch (MinHash LSH) | 2.0.0 |
 | Embeddings / reranker | FlagEmbedding (BGE-M3, BGE-Reranker-v2-m3), transformers, torch (CPU) | 1.4.2, 5.27.0, 2.15.0 |
 | Vector client | qdrant-client | 1.15.0 |
 | Semantic cache | redisvl | 0.26.0 |
@@ -137,7 +136,6 @@ sequenceDiagram
     participant MinIO
     participant Worker as Celery worker
     participant Presidio
-    participant LSH as MinHash LSH (Redis)
     participant Qdrant
     participant PG as PostgreSQL
 
@@ -147,9 +145,9 @@ sequenceDiagram
     API->>PG: admin_events: document.upload
     API->>Worker: ingest_file_task(path, source_type, groups, workspace_id)
     Worker->>MinIO: download
-    Worker->>Worker: parse + chunk by structure
-    Worker->>Presidio: redact each chunk
-    Worker->>LSH: skip chunks ≥ 0.9 similar in this workspace
+    Worker->>Worker: parse by structure
+    Worker->>Presidio: redact text and headings
+    Worker->>Worker: split into chunks (to search) inside sections (to read)
     Worker->>Worker: BGE-M3 dense + sparse (batched)
     Worker->>Qdrant: upsert points (groups, workspace_id, is_active, document_id)
     Worker->>Qdrant: mark previous version is_active=false
@@ -216,7 +214,7 @@ PostgreSQL (Alembic revisions `0001_initial_schema`, `0002_workspaces_and_admin_
 
 Qdrant collection `ask_the_company`: default 1024-dim cosine vector (dense), sparse vector
 `text-sparse`; payload `text`, `filename`, `source_type`, `allowed_groups`, `workspace_id`,
-`is_active`, `document_id`, `chunk_id`.
+`is_active`, `document_id`, `chunk_id`, `chunk_index`, `section_text` (the text the model reads around a chunk).
 
 ---
 
@@ -244,7 +242,7 @@ Qdrant collection `ask_the_company`: default 1024-dim cosine vector (dense), spa
 | Control | Where |
 |:---|:---|
 | ACL + workspace + `is_active` filter on every vector search | `src/retrieval/search.py` (`build_acl_filter`) |
-| Workspace scoping of cache, dedup, versions and admin views | `search.py`, `ingestion/pipeline.py`, `main.py` |
+| Workspace scoping of cache, versions and admin views | `search.py`, `ingestion/pipeline.py`, `main.py` |
 | PII redaction before embedding and in audit logs; fail closed | `ingestion/parsers.py`, `main.py` |
 | Upload validation: extension allowlist, size cap, sanitised filename, known groups only | `main.py` |
 | No default secrets: startup refuses missing or known-insecure values | `config.py` (`validate_runtime_secrets`) |
