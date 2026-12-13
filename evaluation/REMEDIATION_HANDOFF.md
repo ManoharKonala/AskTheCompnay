@@ -256,16 +256,16 @@ Left for the owner:
 `.github/workflows/quality.yml` runs it on every push to `quality/**` (70 to 115 minutes per model, CPU only).
 11 answerable questions, 6 that must be refused, 45 chunks: a small set, and scores move by about one question between runs.
 
-| Measured | Before fixes (3B) | 3B, two runs | 8B, two runs | 3B after F-038 | 8B after F-038 |
+| Measured | Before fixes (3B) | 3B, two runs | 8B, two runs | 3B after F-038, two runs | 8B after F-038, two runs |
 |---|---|---|---|---|---|
-| Correct answers | 5/10 | 9/11, 8/11 | 7/11, 7/11 | 5/11 | **11/11** |
-| Wrong answers | 1 | 0, 1 | 0, 0 | 1 | 0 |
-| Unanswerable questions refused | 6/6 | 6/6, 6/6 | 6/6, 6/6 | 6/6 | 6/6 |
+| Correct answers | 5/10 | 9/11, 8/11 | 7/11, 7/11 | 5/11, 6/11 | **11/11, 11/11** |
+| Wrong answers | 1 | 0, 1 | 0, 0 | 1, 0 | 0, 0 |
+| Unanswerable questions refused | 6/6 | 6/6, 6/6 | 6/6, 6/6 | 6/6, 6/6 | 6/6, 6/6 |
 | Right chunk ranked first | 10/10 | 11/11 | 11/11 | 11/11 | 11/11 |
 | ACL leaks | 0 | 0 | 0 | 0 | 0 |
 
 The stricter not-found rule in the prompt helps `llama3.1:8b` (the default) and hurts `llama3.2:3b`, which then
-refuses good questions. It is kept for the default; do not deploy the 3B model. One 8B run on the same questions the
+refuses good questions. It is kept for the default; do not deploy the 3B model. Two 8B runs on the same questions the
 fix was made for is not proof: repeat it on a larger, separate set.
 
 Why the cutoff changed: without the old cutoff, both models refused all five off-topic questions it
