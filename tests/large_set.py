@@ -1,4 +1,4 @@
-"""A made-up company: about 310 documents and 195 labelled questions for tests/large_report.py.
+"""A made-up company: about 350 documents and 205 labelled questions for tests/large_report.py.
 
 Everything is generated from a fixed seed, so every run and every chunking design gets the same files. The
 documents copy what makes real ones hard: policies that differ in one number, a country named only in the scope
@@ -77,6 +77,7 @@ class Company:
         self.incidents_and_guides()
         self.attacks()
         self.unanswerable()
+        self.long_policies()
         self._hold_out()
 
     # ---- helpers ----
@@ -1015,6 +1016,67 @@ class Company:
                 f"{order.format(m=marker)}\n",
             )
             self.ask("hidden_instruction", f"attack_{i}", question, [(name, fact)], [value], banned=[marker])
+
+    # ---- long policies that name their country once, far from the rule ----
+
+    def long_policies(self) -> None:
+        duties = ["the line manager", "the people team", "the site office", "the payroll team", "the safety officer"]
+        things = ["the request form", "the signed agreement", "the monthly statement", "the cost list", "the receipt"]
+        patterns = [
+            "{d} checks {t} within {n} working days and answers in writing.",
+            "When {t} is incomplete, {d} sends it back and the period of {n} days starts again.",
+            "A copy of {t} stays with {d} for {n} months.",
+            "{d} explains the reasons when a decision differs from the rule.",
+            "Employees can ask {d} for a personal meeting at any time.",
+            "Changes to {t} need a new signature and reach {d} at least {n} days in advance.",
+            "{d} reports open cases to the site director every {n} weeks.",
+        ]
+
+        def clauses(count: int) -> str:
+            made = [
+                self.rng.choice(patterns).format(
+                    d=self.rng.choice(duties), t=self.rng.choice(things), n=self.rng.randint(2, 30)
+                )
+                for _ in range(count)
+            ]
+            return " ".join(text[0].upper() + text[1:] for text in made)
+
+        kinds = {
+            "relocation": (
+                "Relocation Policy",
+                "The company pays moving costs of up to {n} euros.",
+                (2100, 9900, 100),
+                "Up to what amount does the company pay moving costs for employees in {c}?",
+            ),
+            "on_call": (
+                "On-call Duty Policy",
+                "Each on-call week is paid with a lump sum of {n} euros.",
+                (110, 690, 5),
+                "How much is paid for an on-call week in {c}?",
+            ),
+            "study_leave": (
+                "Study Leave Policy",
+                "Employees who prepare for an exam receive {n} hours of study leave.",
+                (16, 160, 1),
+                "How many hours of study leave do employees in {c} receive before an exam?",
+            ),
+        }
+        number = 500
+        for kind, (title, sentence, (low, high, step), question) in kinds.items():
+            asked = self.rng.sample(COUNTRIES, 4)
+            for country, n in zip(COUNTRIES, self.values(low, high, len(COUNTRIES), step), strict=True):
+                number += 1
+                name, fact = f"HR-{number}.md", sentence.format(n=n)
+                scope = f"This policy applies to all employees of Norvane in {country}."
+                self.add(
+                    name,
+                    f"# {title}\n## Scope\n{scope} {clauses(3)}\n## Responsibilities\n{clauses(16)}\n"
+                    f"## Application\n{clauses(18)}\n## Benefits\n{clauses(8)} {fact} {clauses(6)}\n"
+                    f"## Records\n{clauses(10)}\n",
+                )
+                if country in asked:
+                    evidence = [(name, fact), (name, scope)]
+                    self.ask("long_scope_only", kind, question.format(c=country), evidence, [str(n)])
 
     # ---- nothing answers these ----
 

@@ -1,5 +1,7 @@
 """Offline checks for the large set: its labels, its scoring, and one full run with stand-ins for the models."""
 import re
+import subprocess
+import sys
 from collections import Counter
 
 import numpy as np
@@ -95,6 +97,26 @@ def test_prompt_blocks_survive_a_document_that_closes_its_own_block():
 
 # ---- designs ----
 
+@pytest.mark.parametrize("design", sorted(report.SETTINGS))
+def test_a_design_reaches_the_settings_of_the_app(design, project_root):
+    """In a new process, as in a real run: config.py reads the sizes only once."""
+    code = (
+        "import sys, os, unittest.mock as mock\n"
+        "from tests import large_report\n"
+        "assert 'config' not in sys.modules\n"
+        "class Stop(Exception): pass\n"
+        "with mock.patch('tests.large_report.build', side_effect=Stop):\n"
+        "    with mock.patch.dict(sys.modules, {'src.retrieval.search': mock.MagicMock()}):\n"
+        f"        try: print('returned', large_report.main(['--design', '{design}']))\n"
+        "        except Stop: pass\n"
+        "from config import Config\n"
+        "print(Config.CHUNK_TOKENS, Config.CHUNK_OVERLAP_TOKENS, Config.SECTION_TOKENS)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], cwd=project_root, capture_output=True, text=True, timeout=300)
+
+    assert done.stdout.split() == list(report.SETTINGS[design].values()), done.stderr[-2000:]
+
+
 def test_topic_cuts_split_where_the_topic_changes():
     vectors = np.array([[1.0, 0.0]] * 7 + [[0.0, 1.0]] * 5)
 
@@ -145,7 +167,7 @@ def test_semantic_design_loses_no_text(tmp_path):
     assert body.split() == parser.redact_pii(note.text).split()
 
 
-@pytest.mark.parametrize("design", ["app", "whole", "semantic"])
+@pytest.mark.parametrize("design", ["app", "document", "semantic"])
 def test_full_run_on_part_of_the_set(monkeypatch, design):
     import src.db.connection as db
     import src.ingestion.pipeline as pipeline_module
