@@ -46,6 +46,10 @@ class Config:
     DATABASE_URL = f"postgresql+pg8000://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
 
     REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+    # Chunk sizes, in estimated tokens: what is searched, what neighbouring chunks share, what the model reads.
+    CHUNK_TOKENS = max(100, int(os.getenv("CHUNK_TOKENS", "400")))
+    CHUNK_OVERLAP_TOKENS = min(CHUNK_TOKENS // 2, int(os.getenv("CHUNK_OVERLAP_TOKENS", "60")))
+    SECTION_TOKENS = max(CHUNK_TOKENS, int(os.getenv("SECTION_TOKENS", "2048")))
     # Reranker score (raw, unbounded) below which a question is refused without calling the LLM.
     MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "-8.0"))
     # A cached answer is reused only for questions closer than this (cosine distance of BGE-M3 vectors).

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -12,10 +13,10 @@ from presidio_analyzer import AnalyzerEngine
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import RecognizerResult as AnonymizerSpan
-from unstructured.chunking.title import chunk_by_title
 from unstructured.partition.auto import partition
 
 from config import Config
+from src.ingestion.chunking import Section, build_chunks, count_tokens, markdown_sections, split_units
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,21 @@ def init_presidio(
     return _analyzer, _anonymizer
 
 
-TABLE_CHUNK_CHARS = 1000
+# The small spaCy model takes title-case phrases such as "Sick Leave" for people. A phrase made only of these
+# words is not a person. Words that are also names (Grant, Mark, Bill, May, Grace) must never be added.
+BUSINESS_WORDS = frozenset("""
+    a access allowance and annual approval architecture audit balance band batch benefit benefits bonus budget business
+    calendar calls carryover change checklist claims code company compliance conduct contact control core customer data
+    day days design doc document documents draft dress duty emergency employee employees enterprise equipment exit
+    expense expenses for getting gift grievance guide handbook health holiday holidays hours hr in incident insurance
+    interview joining key leave limits list management manager maternity meal medical minimum maximum midpoint notice
+    of office onboarding order orders overtime overview part password paternity pay payroll performance period plan
+    policies policy privacy probation procedure procedures process products project purchase quality quarterly quick
+    rag rate rates records redressal register release remote report reports request requests restricted retention
+    review risk role rules safety salary security service shift sick special standard start started steps summary
+    support system target team tech the time training travel type unpaid update updates values vendor version visitor
+    warehouse weekly work working
+""".split())
 
 PII_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"]
 
@@ -100,7 +115,7 @@ def redact_pii(text: str) -> str:
 
 
 def _find_pii(text: str) -> list[AnonymizerSpan]:
-    """PII spans in the text. Codes and amounts (M1, 140000) are cut out of PERSON spans."""
+    """PII spans in the text. Codes, amounts (M1, 140000) and business phrases are not part of a PERSON."""
     analyzer, _ = init_presidio()
     spans = []
     for found in analyzer.analyze(text=text, entities=PII_ENTITIES, language="en"):
@@ -108,7 +123,9 @@ def _find_pii(text: str) -> list[AnonymizerSpan]:
             spans.append(AnonymizerSpan(found.entity_type, found.start, found.end, found.score))
             continue
         for part in re.finditer(r"[^\s,;|]+(?:\s+[^\s,;|]+)*", _blank_codes(text[found.start:found.end])):
-            spans.append(AnonymizerSpan("PERSON", found.start + part.start(), found.start + part.end(), found.score))
+            if not set(re.findall(r"[^\W_]+", part.group().lower())) <= BUSINESS_WORDS:
+                start = found.start + part.start()
+                spans.append(AnonymizerSpan("PERSON", start, start + len(part.group()), found.score))
     return spans
 
 
@@ -147,90 +164,63 @@ class BaseParser:
             raise RuntimeError("Presidio PII redaction engine is not initialized.")
         return redact_pii(text)
 
-    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
+    def parse(
+        self, filepath: str, allowed_groups: list[str] | None = None, filename: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Chunks of a file. `filename` is the document's own name when `filepath` is a temporary copy."""
         raise NotImplementedError
 
 
 class ConfluenceParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
+    """Markdown, split at its headings."""
+
+    def parse(
+        self, filepath: str, allowed_groups: list[str] | None = None, filename: str | None = None
+    ) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         with open(filepath, encoding="utf-8") as f:
             content = f.read()
+        # Allowed Groups lines inside the file are ignored: the form field is the only source of truth.
+        title = filename or os.path.basename(filepath)
+        return build_chunks(markdown_sections(content, title, self.redact_pii), validated_groups)
 
-        pattern = r"(?=(?:^|\n)#+\s+)"
-        sections = re.split(pattern, content)
 
-        chunks = []
-        chunk_idx = 0
-
-        for section in sections:
-            section = section.strip()
-            if not section:
-                continue
-
-            # Redact PII; in-file Allowed Groups headers are ignored (form field is the only source of truth)
-            redacted_section = self.redact_pii(section)
-
-            chunks.append({
-                "text_content": redacted_section,
-                "chunk_index": chunk_idx,
-                "allowed_groups": list(validated_groups),
-            })
-            chunk_idx += 1
-
-        return chunks
+SLACK_GAP_SECONDS = 600
 
 
 class SlackParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
+    """One section per Slack thread. Messages outside threads form a conversation until a 10-minute gap."""
+
+    def parse(
+        self, filepath: str, allowed_groups: list[str] | None = None, filename: str | None = None
+    ) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         with open(filepath, encoding="utf-8") as f:
             messages = json.load(f)
-
         if not isinstance(messages, list):
             return []
 
-        messages.sort(key=lambda x: float(x.get("ts", 0)))
+        # A message that starts a thread carries its own timestamp as thread_ts, like its replies.
+        conversations: dict[str, list[dict[str, Any]]] = {}
+        loose_key, last_ts = "", 0.0
+        for message in sorted(messages, key=lambda m: float(m.get("ts", 0))):
+            if not message.get("text"):
+                continue
+            key = message.get("thread_ts")
+            if not key:
+                ts = float(message.get("ts", 0))
+                if not loose_key or ts - last_ts >= SLACK_GAP_SECONDS:
+                    loose_key = f"loose-{message.get('ts', 0)}"
+                key, last_ts = loose_key, ts
+            conversations.setdefault(key, []).append(message)
 
-        threads = []
-        current_thread: list[tuple[Any, Any]] = []
-        last_ts = 0.0
-
-        for msg in messages:
-            user = msg.get("user", "Unknown")
-            text = msg.get("text", "")
-            ts_str = msg.get("ts", "0")
-            ts = float(ts_str)
-
-            if not current_thread:
-                current_thread.append((user, text))
-            else:
-                if ts - last_ts < 600:
-                    current_thread.append((user, text))
-                else:
-                    threads.append(current_thread)
-                    current_thread = [(user, text)]
-            last_ts = ts
-
-        if current_thread:
-            threads.append(current_thread)
-
-        chunks = []
-        for idx, thread in enumerate(threads):
-            thread_text = []
-            for user, text in thread:
-                thread_text.append(f"User {user}: {text}")
-            full_thread_content = "\n".join(thread_text)
-
-            redacted_content = self.redact_pii(full_thread_content)
-
-            chunks.append({
-                "text_content": f"[Slack Conversation {idx}]\n" + redacted_content,
-                "chunk_index": idx,
-                "allowed_groups": list(validated_groups),
-            })
-
-        return chunks
+        sections = []
+        for index, thread in enumerate(conversations.values()):
+            started = float(thread[0].get("ts", 0))
+            day = f", {datetime.fromtimestamp(started, UTC):%Y-%m-%d}" if started else ""
+            units = [self.redact_pii(f"User {m.get('user', 'Unknown')}: {m['text']}") + "\n" for m in thread]
+            sections.append(Section(f"[Slack Conversation {index}{day}]", units))
+        return build_chunks(sections, validated_groups)
 
 
 def read_tables(filepath: str) -> dict[str, pd.DataFrame]:
@@ -253,7 +243,9 @@ def read_tables(filepath: str) -> dict[str, pd.DataFrame]:
 class ExcelCSVParser(BaseParser):
     """One line per row, each value behind its column name, so a chunk makes sense on its own."""
 
-    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
+    def parse(
+        self, filepath: str, allowed_groups: list[str] | None = None, filename: str | None = None
+    ) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         try:
             tables = read_tables(filepath)
@@ -263,7 +255,8 @@ class ExcelCSVParser(BaseParser):
 
         chunks: list[dict[str, Any]] = []
         for sheet, table in tables.items():
-            title = f"Table: {os.path.basename(filepath)}" + (f" - Sheet: {self.redact_pii(sheet)}" if sheet else "")
+            title = f"Table: {filename or os.path.basename(filepath)}"
+            title += f" - Sheet: {self.redact_pii(sheet)}" if sheet else ""
             # A file without a header row has data in its first line, so column names are redacted too.
             names = [self.redact_pii(str(column)) for column in table.columns]
             lines: list[str] = []
@@ -273,45 +266,69 @@ class ExcelCSVParser(BaseParser):
                     for name, value in zip(names, row, strict=True)
                     if str(value).strip()
                 ]
-                if not cells:
-                    continue
-                line = "; ".join(cells)
-                if lines and sum(map(len, lines)) + len(line) > TABLE_CHUNK_CHARS:
-                    chunks.append(self._chunk(title, lines, len(chunks), validated_groups))
-                    lines = []
-                lines.append(line)
-            if lines:
-                chunks.append(self._chunk(title, lines, len(chunks), validated_groups))
+                if cells:
+                    lines.extend(self._row_lines(cells))
+            # Rows are complete on their own: no overlap, and no section, which would only add other rows' figures.
+            for part in split_units(lines, Config.CHUNK_TOKENS, 0):
+                text = f"{title} - Chunk {len(chunks)}\n\n" + "".join(part).strip()
+                chunks.append({"text_content": text, "section_text": None, "chunk_index": len(chunks),
+                               "allowed_groups": list(validated_groups)})
         return chunks
 
     @staticmethod
-    def _chunk(title: str, lines: list[str], index: int, groups: list[str]) -> dict[str, Any]:
-        text = f"{title} - Chunk {index}\n\n" + "\n".join(lines)
-        return {"text_content": text, "chunk_index": index, "allowed_groups": list(groups)}
+    def _row_lines(cells: list[str]) -> list[str]:
+        """The row as one line. A row too long for a chunk continues on lines that repeat its first cell."""
+        line = "; ".join(cells) + "\n"
+        if len(cells) == 1 or count_tokens(line) <= Config.CHUNK_TOKENS:
+            return [line]
+        first = cells[0] if count_tokens(cells[0]) <= Config.CHUNK_TOKENS // 4 else cells[0][:100]
+        room = Config.CHUNK_TOKENS - count_tokens(first) - 1
+        parts = split_units([f"{cell}; " for cell in cells[1:]], room, 0)
+        return [f"{first}; {''.join(part).strip().removesuffix(';')}\n" for part in parts]
+
+
+# PDF titles are guessed from the layout, so a short "section" is joined with the next one.
+PDF_MIN_SECTION_TOKENS = 100
+PDF_SKIPPED = {"Header", "Footer", "PageBreak", "PageNumber"}
 
 
 class PDFParser(BaseParser):
-    def parse(self, filepath: str, allowed_groups: list[str] | None = None) -> list[dict[str, Any]]:
+    """Text under the titles that the layout model finds, with the page on which each section starts."""
+
+    def parse(
+        self, filepath: str, allowed_groups: list[str] | None = None, filename: str | None = None
+    ) -> list[dict[str, Any]]:
         validated_groups = validate_allowed_groups(allowed_groups)
         try:
-            # Unstructured handles OCR automatically via Tesseract/Paddle if installed
+            # Scanned pages go through Tesseract OCR.
             elements = partition(filename=filepath, strategy="hi_res")
-            chunks_elements = chunk_by_title(elements)
         except Exception as e:
-            logger.error(f"Unstructured parsing failed for {filepath}: {e}")
+            logger.error(f"PDF parsing failed for {filepath}: {e}")
             raise
+        return build_chunks(self._sections(elements, filename or os.path.basename(filepath)), validated_groups)
 
-        chunks = []
-        for idx, chunk in enumerate(chunks_elements):
-            text = str(chunk)
-            if not text.strip():
+    def _sections(self, elements: list[Any], title: str) -> list[Section]:
+        sections: list[Section] = []
+        name, page, size = "", None, 0
+        units: list[str] = []
+
+        def close() -> None:
+            if units:
+                where = f"Document: {title}" + (f", page {page}" if page else "")
+                sections.append(Section(f"{where} > {name}" if name else where, list(units)))
+                units.clear()
+
+        for element in elements:
+            text = self.redact_pii(str(element).strip())
+            if not text or element.category in PDF_SKIPPED:
                 continue
-            redacted_text = self.redact_pii(text)
-            chunks.append({
-                "text_content": f"Document: {os.path.basename(filepath)} - Part {idx+1}\n\n{redacted_text}",
-                "chunk_index": idx,
-                "allowed_groups": list(validated_groups),
-            })
-
-        return chunks
-
+            is_title = element.category == "Title"
+            if is_title and size >= PDF_MIN_SECTION_TOKENS:
+                close()
+                size = 0
+            if not units:
+                name, page = text[:120] if is_title else "", element.metadata.page_number
+            units.append(text + "\n\n")
+            size += count_tokens(text)
+        close()
+        return sections
