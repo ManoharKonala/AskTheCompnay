@@ -1,0 +1,84 @@
+name: Large set
+
+# Compares chunking designs on the made-up company in tests/large_set.py. Real models, no LLM.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["quality/**"]
+    paths:
+      - "tests/large_*.py"
+      - "tests/chunk_designs.py"
+      - "src/ingestion/**"
+      - "src/retrieval/search.py"
+      - ".github/workflows/large_set.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: large-set-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  search:
+    name: Large set, ${{ matrix.design }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        design: [app, large, whole, semantic]
+    env:
+      APP_ENV: dev
+      POSTGRES_USER: askthecompany
+      POSTGRES_PASSWORD: test_password
+      POSTGRES_HOST: localhost
+      POSTGRES_DB: large
+    services:
+      postgres:
+        image: postgres:15.10-alpine
+        env:
+          POSTGRES_USER: askthecompany
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: large
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      redis:
+        image: redis:8.2.13-alpine
+        ports: ["6379:6379"]
+      qdrant:
+        image: qdrant/qdrant:v1.15.4
+        ports: ["6333:6333"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m spacy download en_core_web_sm
+      - name: Run the report
+        run: |
+          set -o pipefail
+          python -m tests.large_report --design ${{ matrix.design }} --json large.json 2>&1 | tee large.log
+      - name: Show the last log lines on failure
+        if: failure()
+        run: |
+          [ -f large.log ] || exit 0
+          text=$(tail -n 40 large.log | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=End of the report log::$text"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-set-${{ matrix.design }}
+          path: |
+            large.json
+            large.log
+          if-no-files-found: ignore

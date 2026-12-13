@@ -5,6 +5,14 @@ on:
   workflow_dispatch:
   push:
     branches: ["quality/**"]
+    paths:
+      - "src/**"
+      - "alembic/**"
+      - "config.py"
+      - "requirements.lock"
+      - "scripts/quality_without_docker.sh"
+      - "tests/quality_report.py"
+      - ".github/workflows/quality.yml"
 
 permissions:
   contents: read
