@@ -296,13 +296,27 @@ few questions, so recheck it on a larger set.
 
 ### The large set
 
-`tests/large_set.py` generates a made-up company: 312 documents and 195 questions, of which 57 are held out (whole
+`tests/large_set.py` generates a made-up company: 348 documents and 207 questions, of which 61 are held out (whole
 families of questions, reported only as totals). `python -m tests.large_report --design app` scores chunking and search;
-`--answers` also asks the LLM. `.github/workflows/large_set.yml` runs four chunking designs (`tests/chunk_designs.py`).
+`--answers` also asks the LLM. `.github/workflows/large_set.yml` runs five chunking designs (`tests/chunk_designs.py`).
 
 Rule for choosing a design, written before the first run: the app's design stays unless another one gets the needed text
 into the prompt for at least 6 more open questions, net, and for at least as many held-out ones. Between designs that
 close, the one with the shorter prompt wins, because prompts decide answer time and cost.
+
+The first run (2a8d3e0) does not count for `large` and `whole`: the size settings arrived after the app had read its
+configuration, so both ran with 400-token chunks. The script now stops when that happens. Valid results of that run, on
+the set as it was then (122 open and 50 held-out answerable questions, needed text in the prompt):
+
+| Design | Open | Held out | Median prompt |
+|---|---|---|---|
+| `app` | 110 | 43 | 695 tokens |
+| `semantic` | 110 | 43 | 695 tokens |
+| `document` (what `whole` really ran) | 118 | 47 | 1671 tokens |
+
+The whole difference is one kind of question: policies that name their country only in the scope section. Those
+policies were short enough to fit in one 400-token chunk, which favours `document`. So 36 policies of about 1,350 tokens
+with 12 questions (`long_scope_only`) were added before the second run; the rule above did not change.
 
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
