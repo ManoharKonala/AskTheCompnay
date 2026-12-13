@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        design: [app, large, whole, semantic]
+        design: [app, large, whole, document, semantic]
     env:
       APP_ENV: dev
       POSTGRES_USER: askthecompany

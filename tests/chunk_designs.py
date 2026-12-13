@@ -3,6 +3,7 @@
 app       400-token chunks inside a heading's section; the model reads the section (up to 2048 tokens)
 large     2048-token chunks with overlap, split at headings; the model reads the chunk
 whole     2048-token chunks with overlap, filled across headings, so a short document is one chunk
+document  400-token chunks filled across headings; the model reads up to 2048 tokens around the match
 semantic  like app, but text without headings is cut where its topic changes
 """
 
@@ -12,9 +13,6 @@ from typing import Any
 from src.ingestion.chunking import Section, build_chunks, count_tokens, markdown_sections
 from src.ingestion.parsers import ConfluenceParser, validate_allowed_groups
 
-LARGE = {"CHUNK_TOKENS": "2048", "CHUNK_OVERLAP_TOKENS": "300", "SECTION_TOKENS": "2048"}
-# Read by config.py, so they must be set before the app is imported.
-SETTINGS: dict[str, dict[str, str]] = {"app": {}, "large": LARGE, "whole": LARGE, "semantic": {}}
 WINDOW = 3  # sentences compared on each side of a possible cut
 MIN_TOPIC_TOKENS = 80
 
@@ -81,7 +79,7 @@ class SemanticParser(ConfluenceParser):
 
 def install(design: str, pipeline: Any) -> None:
     """Makes the pipeline use the design for Markdown. The other file types only follow the sizes."""
-    if design == "whole":
+    if design in ("whole", "document"):
         pipeline.parsers["confluence"] = WholeDocumentParser()
     elif design == "semantic":
         pipeline.parsers["confluence"] = SemanticParser(pipeline.model)

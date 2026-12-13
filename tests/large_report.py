@@ -22,10 +22,14 @@ import tempfile
 import time
 from typing import Any
 
-from tests.chunk_designs import SETTINGS
 from tests.large_set import Question, build
 from tests.quality_report import NoHyde, annotate, ask, has_facts, leaked_sources, normalise
 
+SMALL = {"CHUNK_TOKENS": "400", "CHUNK_OVERLAP_TOKENS": "60", "SECTION_TOKENS": "2048"}
+LARGE = {"CHUNK_TOKENS": "2048", "CHUNK_OVERLAP_TOKENS": "300", "SECTION_TOKENS": "2048"}
+# The designs are described in tests/chunk_designs.py. config.py reads the sizes once, when it is first imported, so
+# nothing above may import the app: main() sets them first and then checks that they arrived.
+SETTINGS = {"app": SMALL, "large": LARGE, "whole": LARGE, "document": SMALL, "semantic": SMALL}
 STAGES = ("dense", "sparse", "hybrid", "reranked")
 _BLOCK = re.compile(
     r'<document index="\d+" source="(.*?)">\n<untrusted_content>\n(.*?)\n</untrusted_content>\n</document>', re.DOTALL
@@ -274,6 +278,13 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.update(SETTINGS[args.design])
 
     from config import Config
+
+    ignored = {name: getattr(Config, name) for name, size in SETTINGS[args.design].items()
+               if getattr(Config, name) != int(size)}
+    if ignored:
+        annotate("Settings", f"The design {args.design} did not take effect: {ignored}", "error")
+        return 1
+
     from src.retrieval.search import SearchService
     from tests.chunk_designs import install
 
