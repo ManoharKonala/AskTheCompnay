@@ -217,17 +217,6 @@ def test_semantic_cache_never_serves_another_workspace(monkeypatch):
     assert service.semantic_cache_lookup("q", ["Public"], workspace_id=1) == "mine"
 
 
-def test_lsh_dedup_keys_are_scoped_to_the_workspace():
-    from src.ingestion.pipeline import lsh_key, lsh_key_in_workspace
-
-    key = lsh_key(3, "confluence", "a.md", 2, 0)
-    assert lsh_key_in_workspace(key, 3)
-    assert not lsh_key_in_workspace(key, 1)
-    # Keys written before workspaces existed belong to the default workspace.
-    assert lsh_key_in_workspace("confluence:a.md:v1:0", 1)
-    assert not lsh_key_in_workspace("confluence:a.md:v1:0", 3)
-
-
 def test_migration_moves_existing_rows_into_the_default_workspace(tmp_path, project_root):
     import os
 

@@ -1,12 +1,10 @@
 import hashlib
 import logging
 import os
+import re
 from functools import lru_cache
-from typing import Any
-from urllib.parse import urlparse
 
 import redis
-from datasketch import MinHash, MinHashLSH
 from FlagEmbedding import BGEM3FlagModel
 from qdrant_client.http import models as rest
 from sqlalchemy.orm import Session
@@ -39,65 +37,20 @@ SEED_SOURCE_DEFAULT_ACLS: dict[str, list[str]] = {
 
 logger = logging.getLogger(__name__)
 
-def build_lsh_redis_config(redis_url: str) -> dict[str, Any]:
-    """Parse REDIS_URL (auth, custom port, db, TLS) into datasketch Redis storage parameters."""
-    parsed = urlparse(redis_url)
-    cfg: dict[str, Any] = {
-        "host": parsed.hostname or "localhost",
-        "port": parsed.port or 6379,
-    }
-    path_db = (parsed.path or "").lstrip("/")
-    if path_db.isdigit():
-        cfg["db"] = int(path_db)
-    if parsed.password:
-        cfg["password"] = parsed.password
-    if parsed.username:
-        cfg["username"] = parsed.username
-    if parsed.scheme == "rediss":
-        cfg["ssl"] = True
-    return cfg
+# Twice a chunk's size, since chunk sizes are estimates. BGE-M3 reads at most 8192.
+EMBEDDING_MAX_TOKENS = min(8192, max(1024, 2 * Config.CHUNK_TOKENS))
+
+_UPLOAD_PREFIX = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}_")
 
 
-def lsh_key(workspace_id: int, source_type: str, filename: str, version: int, chunk_index: int) -> str:
-    """MinHash LSH key for one chunk; the workspace prefix keeps dedup inside a workspace."""
-    return f"ws{workspace_id}|{source_type}:{filename}:v{version}:{chunk_index}"
+def document_name(object_name: str) -> str:
+    """The uploaded file's own name. Stored objects have a random prefix, which would make every upload a new
+    document and leave the previous version active."""
+    return _UPLOAD_PREFIX.sub("", object_name, count=1)
 
 
-def _split_lsh_key(key: Any) -> tuple[int | None, str]:
-    key_str = key.decode("utf-8", errors="ignore") if isinstance(key, bytes) else str(key)
-    prefix, sep, rest = key_str.partition("|")
-    if sep and prefix.startswith("ws") and prefix[2:].isdigit():
-        return int(prefix[2:]), rest
-    return None, key_str
-
-
-def lsh_key_in_workspace(key: Any, workspace_id: int) -> bool:
-    """Keys written before workspaces existed have no prefix and belong to the default workspace."""
-    key_workspace, _ = _split_lsh_key(key)
-    if key_workspace is None:
-        return workspace_id == DEFAULT_WORKSPACE_ID
-    return key_workspace == workspace_id
-
-
-def _is_same_document_lsh_key(key: Any, source_type: str, filename: str) -> bool:
-    _, key_str = _split_lsh_key(key)
-    return key_str.startswith(f"{source_type}:{filename}:") or key_str.startswith(f"{filename}_")
-
-
-# Initialize Redis client for LSH storage
-try:
-    redis_client = redis.from_url(Config.REDIS_URL)
-    lsh = MinHashLSH(
-        threshold=0.9,
-        num_perm=128,
-        storage_config={
-            "type": "redis",
-            "redis": build_lsh_redis_config(Config.REDIS_URL),
-        },
-    )
-except Exception as e:
-    logger.error(f"Failed to initialize MinHashLSH with Redis: {e}")
-    lsh = None
+# Used to clear cached answers when a document changes.
+redis_client = redis.from_url(Config.REDIS_URL)
 
 
 @lru_cache(maxsize=1)
@@ -163,7 +116,7 @@ class IngestionPipeline:
                 parts = filepath.replace("minio://", "").split("/")
                 bucket_name = parts[0]
                 object_name = "/".join(parts[1:])
-                filename = object_name
+                filename = document_name(object_name)
 
                 import tempfile
 
@@ -189,45 +142,13 @@ class IngestionPipeline:
                 raise ValueError(f"No parser found for source type: {source_type}")
 
             try:
-                chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups)
+                chunks_data = parser.parse(actual_filepath, allowed_groups=validated_groups, filename=filename)
             except Exception as e:
                 logger.error(f"Failed to parse {filename}: {e}")
                 raise
 
             if not chunks_data:
                 logger.warning(f"No text extracted from {filename}")
-                return
-
-            # MinHash Deduplication (allow updates to the same document; dedup across other docs)
-            unique_chunks_data = []
-            pending_lsh = []
-            for chunk in chunks_data:
-                text = chunk["text_content"]
-                m = MinHash(num_perm=128)
-                for word in text.split():
-                    m.update(word.encode("utf8"))
-
-                is_duplicate = False
-                if lsh:
-                    result = lsh.query(m)
-                    other_matches = [
-                        k
-                        for k in result
-                        if lsh_key_in_workspace(k, workspace_id)
-                        and not _is_same_document_lsh_key(k, source_type, filename)
-                    ]
-                    if other_matches:
-                        is_duplicate = True
-                        logger.info(f"Duplicate chunk found and skipped: {other_matches[0]}")
-
-                if not is_duplicate:
-                    unique_chunks_data.append(chunk)
-                    pending_lsh.append((chunk, m))
-
-            chunks_data = unique_chunks_data
-
-            if not chunks_data:
-                logger.warning(f"No unique chunks found in {filename} after deduplication.")
                 return
 
             logger.info(f"Extracted {len(chunks_data)} chunks. Generating embeddings...")
@@ -242,7 +163,7 @@ class IngestionPipeline:
                 return_sparse=True,
                 return_colbert_vecs=False,
                 batch_size=Config.EMBEDDING_BATCH_SIZE,
-                max_length=512
+                max_length=EMBEDDING_MAX_TOKENS
             )
 
             dense_vecs = embeddings_output['dense_vecs']
@@ -261,17 +182,6 @@ class IngestionPipeline:
                 Document.is_active == 1,
             ).all()
             prior_active_ids = [d.id for d in prior_active_docs]
-            prior_lsh_keys = [
-                old_key
-                for old_doc in prior_active_docs
-                for old_chunk in getattr(old_doc, "chunks", [])
-                for old_key in (
-                    lsh_key(workspace_id, source_type, filename, old_doc.version, old_chunk.chunk_index),
-                    f"{source_type}:{filename}:v{old_doc.version}:{old_chunk.chunk_index}",
-                    f"{filename}_{old_chunk.chunk_index}",
-                )
-            ]
-
             new_version = (latest_doc.version + 1) if latest_doc else 1
             upserted_to_qdrant = False
             doc = Document(
@@ -316,6 +226,8 @@ class IngestionPipeline:
                                 "source_type": source_type,
                                 "is_active": True,
                                 "text": chunk_data["text_content"],
+                                "chunk_index": chunk_data["chunk_index"],
+                                "section_text": chunk_data.get("section_text"),
                                 "allowed_groups": chunk_data["allowed_groups"]
                             }
                         )
@@ -375,22 +287,6 @@ class IngestionPipeline:
                     except Exception as comp_err:
                         logger.error(f"Compensation delete in Qdrant failed for doc {doc.id}: {comp_err}")
                 raise
-
-            if lsh:
-                # Evict prior version LSH keys and insert current active version keys
-                for old_key in prior_lsh_keys:
-                    try:
-                        if old_key in lsh:
-                            lsh.remove(old_key)
-                    except Exception as lsh_err:
-                        logger.warning(f"Could not evict LSH key {old_key}: {lsh_err}")
-                for chunk, m in pending_lsh:
-                    new_key = lsh_key(workspace_id, source_type, filename, new_version, chunk["chunk_index"])
-                    try:
-                        if new_key not in lsh:
-                            lsh.insert(new_key, m)
-                    except Exception as lsh_err:
-                        logger.warning(f"Could not insert LSH key {new_key}: {lsh_err}")
         finally:
             if is_temp and os.path.exists(actual_filepath):
                 try:

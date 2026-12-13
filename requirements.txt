@@ -34,7 +34,6 @@ celery==5.4.0
 minio==7.2.7
 presidio-analyzer>=2.2.0
 presidio-anonymizer>=2.2.0
-datasketch>=1.6.0
 redisvl>=0.1.0
 langfuse>=5.3.0,<6.0.0  # SDK 5 needs a Langfuse server >= 4.59 (docker-compose.yml runs v4)
 prometheus-fastapi-instrumentator>=6.0.0

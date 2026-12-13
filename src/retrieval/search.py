@@ -16,6 +16,11 @@ from src.observability import observe, tracing_client
 
 logger = logging.getLogger(__name__)
 
+# Question and chunk together; the library's default (512) could cut off the end of a full chunk.
+RERANK_MAX_TOKENS = min(8192, max(1024, 2 * Config.CHUNK_TOKENS))
+# How many of the best sections the model reads in full. The other results stay as short chunks.
+FULL_SECTIONS = 3
+
 def build_acl_filter(user_groups: list[str], workspace_id: int) -> rest.Filter:
     """Qdrant filter: same workspace, groups intersecting the caller's (plus Public), active versions."""
     allowed_list = sorted(set(user_groups) | {"Public"})
@@ -50,6 +55,46 @@ def can_reuse_answer(question: str, cached_question: str, distance: float) -> bo
     )
 
 
+def chunk_body(text: str) -> str:
+    """The text below a chunk's first line, which names its document."""
+    return " ".join(text.partition("\n\n")[2].split()) or text
+
+
+def drop_repeats(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keeps the first of several identical chunks, for example from two copies of a file.
+
+    Only exact copies count: near-identical policies (Berlin 30 days, Pune 18 days) are different answers. It is
+    done here, after the permission filter, so one user's restricted copy never hides another user's public one.
+    """
+    seen: set[str] = set()
+    kept = []
+    for chunk in chunks:
+        # The heading path is part of the meaning: "18 days" under India is not "18 days" under Germany.
+        key = f"{chunk['text'].partition(chr(10))[0].partition(' > ')[2]}|{chunk_body(chunk['text'])}"
+        if key not in seen:
+            seen.add(key)
+            kept.append(chunk)
+    return kept
+
+
+def read_sections(chunks: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """The best `limit` results, where the top ones show their whole section instead of the matching chunk."""
+    results: list[dict[str, Any]] = []
+    sections: set[tuple[Any, str]] = set()
+    for chunk in chunks:
+        section = chunk.pop("section_text", None)
+        if section:
+            if (chunk["document_id"], section) in sections:
+                continue  # the model already reads this chunk as part of its section
+            if len(sections) < FULL_SECTIONS:
+                sections.add((chunk["document_id"], section))
+                chunk["text"] = section
+        results.append(chunk)
+        if len(results) == limit:
+            break
+    return results
+
+
 class SearchService:
     def __init__(self, pipeline: IngestionPipeline | None = None, llm_service=None):
         if pipeline:
@@ -64,7 +109,7 @@ class SearchService:
         if FlagReranker:
             try:
                 logger.info("Initializing BGE-Reranker model...")
-                self.reranker = FlagReranker('BAAI/bge-reranker-v2-m3', use_fp16=False)
+                self.reranker = FlagReranker('BAAI/bge-reranker-v2-m3', use_fp16=False, max_length=RERANK_MAX_TOKENS)
             except Exception as e:
                 logger.warning(f"Could not load FlagReranker: {e}")
 
@@ -284,8 +329,11 @@ class SearchService:
                     "text": payload["text"],
                     "filename": payload["filename"],
                     "source_type": payload["source_type"],
-                    "allowed_groups": payload["allowed_groups"]
+                    "allowed_groups": payload["allowed_groups"],
+                    "document_id": payload.get("document_id"),
+                    "section_text": payload.get("section_text"),
                 })
+            retrieved_chunks = drop_repeats(retrieved_chunks)
         except Exception as e:
             logger.error(f"Qdrant search failed: {e}")
             return []
@@ -320,5 +368,4 @@ class SearchService:
                 chunk["rerank_score"] = None
                 chunk["reranked"] = False
 
-        # Return the top-K chunks
-        return retrieved_chunks[:limit]
+        return read_sections(retrieved_chunks, limit)
