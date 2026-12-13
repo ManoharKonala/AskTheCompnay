@@ -57,7 +57,8 @@ if [ ! -x "$WORK/qdrant" ]; then
   curl -fsSL "https://github.com/qdrant/qdrant/releases/download/$QDRANT_VERSION/qdrant-x86_64-unknown-linux-musl.tar.gz" |
     tar -xz -C "$WORK"
 fi
-curl -fs localhost:6333/readyz >/dev/null 2>&1 || (cd "$WORK" && nohup ./qdrant >qdrant.log 2>&1 &)
+# "cd &&" here would leave a shell holding this script's output open, and a notebook cell would never finish.
+curl -fs localhost:6333/readyz >/dev/null 2>&1 || (cd "$WORK"; nohup ./qdrant >qdrant.log 2>&1 </dev/null &)
 wait_for Qdrant curl -fs localhost:6333/readyz
 
 if [ ! -x "$WORK/ollama/bin/ollama" ]; then
@@ -66,7 +67,7 @@ if [ ! -x "$WORK/ollama/bin/ollama" ]; then
     tar -xz -C "$WORK/ollama"
 fi
 curl -fs localhost:11434/api/version >/dev/null 2>&1 ||
-  (OLLAMA_MODELS="$WORK/models" nohup "$WORK/ollama/bin/ollama" serve >"$WORK/ollama.log" 2>&1 &)
+  (OLLAMA_MODELS="$WORK/models" nohup "$WORK/ollama/bin/ollama" serve >"$WORK/ollama.log" 2>&1 </dev/null &)
 wait_for Ollama curl -fs localhost:11434/api/version
 
 echo "== Python packages"
