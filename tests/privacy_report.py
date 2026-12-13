@@ -107,7 +107,8 @@ def use_finder(find: Finder, parsers: Any) -> None:
             return [RecognizerResult("PERSON", start, end, score) for start, end, score in find(text)]
 
     analyzer, _ = parsers.init_presidio(force_reload=True)
-    analyzer.registry.remove_recognizer("SpacyRecognizer")
+    for current in analyzer.registry.get_recognizers(language="en", entities=["PERSON"]):
+        analyzer.registry.remove_recognizer(current.name)
     analyzer.registry.add_recognizer(NameFinder(supported_entities=["PERSON"], name="NameFinder"))
 
 
@@ -118,7 +119,7 @@ def measure(title: str, parsers: Any) -> list[dict[str, Any]]:
     totals = {f"{part} {k}": v for part, rows in (("open", opened), ("held-out", held))
               for k, v in summary(rows).items() if " by " not in k}
     annotate(f"{title}: totals", {**totals, "texts": len(opened) + len(held), "seconds": seconds})
-    bad = [f"{r['what']} | {r['place']} | {r['text']!r}" for r in opened if not r["good"]]
+    bad = [f"{r['what']} | {r['place']} | {r['x']} | {r['text']!r}" for r in opened if not r["good"]]
     detail = {k: v for k, v in summary(opened).items() if " by " in k}
     annotate(f"{title}: open ones", json.dumps(detail, ensure_ascii=False) + "\n" + "\n".join(bad)[:2600])
     return opened + held

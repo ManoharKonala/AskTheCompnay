@@ -34,7 +34,7 @@ def count_tokens(text: str) -> int:
     return sum(ceil(len(word) / 5) if word.isascii() else len(word) for word in _WORD.findall(text))
 
 
-def _cut(text: str, limit: int) -> list[str]:
+def cut_text(text: str, limit: int) -> list[str]:
     """Pieces of at most `limit` tokens that join back to exactly `text`."""
     if count_tokens(text) <= limit:
         return [text]
@@ -45,7 +45,7 @@ def _cut(text: str, limit: int) -> list[str]:
             return [
                 piece
                 for part in _merge([text[a:b] for a, b in zip(cuts, cuts[1:], strict=False)], limit)
-                for piece in _cut(part, limit)
+                for piece in cut_text(part, limit)
             ]
     return [text[i:i + limit] for i in range(0, len(text), limit)]
 
@@ -82,14 +82,14 @@ def _fit(unit: str, limit: int) -> list[str]:
         head, rows = "".join(lines[:2]), lines[2:]
         room = limit - count_tokens(head)
         if room > limit // 4:
-            return [head + part for part in _merge((p for row in rows for p in _cut(row, room)), room)]
+            return [head + part for part in _merge((p for row in rows for p in cut_text(row, room)), room)]
     if _is_code(unit) and len(lines) > 2:
         fence = lines[0].strip()[:3]
         room = limit - count_tokens(lines[0]) - 2 * len(fence)
         if room > limit // 4:
             body = "".join(lines[1:-1] if _FENCE.match(lines[-1]) else lines[1:])
-            return [f"{lines[0]}{part.rstrip()}\n{fence}\n" for part in _cut(body, room)]
-    return _cut(unit, limit)
+            return [f"{lines[0]}{part.rstrip()}\n{fence}\n" for part in cut_text(body, room)]
+    return cut_text(unit, limit)
 
 
 def _tail(unit: str, limit: int) -> str:

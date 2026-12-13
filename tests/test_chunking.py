@@ -12,7 +12,7 @@ import src.ingestion.parsers as parsers
 import src.ingestion.pipeline as pipe_mod
 from config import Config
 from src.db.models import Base, Document
-from src.ingestion.chunking import Section, _cut, build_chunks, count_tokens, markdown_sections, split_units
+from src.ingestion.chunking import Section, build_chunks, count_tokens, cut_text, markdown_sections, split_units
 from src.ingestion.parsers import ConfluenceParser, ExcelCSVParser, PDFParser, SlackParser
 from src.retrieval.search import drop_repeats, read_sections
 
@@ -108,7 +108,7 @@ def test_no_text_is_lost_and_no_group_is_too_long():
     alphabet = ["word", "Überstunden", "रुपये", "休暇", "a" * 300, "9,000.50", "x. ", "\n", "\n\n", "?! ", "\t"]
     for _ in range(200):
         text = " ".join(rng.choices(alphabet, k=rng.randint(1, 400)))
-        pieces = _cut(text, 50)
+        pieces = cut_text(text, 50)
         assert "".join(pieces) == text
         assert all(count_tokens(piece) <= 50 for piece in pieces)
         assert all(count_tokens("".join(group)) <= 50 for group in split_units([text], 50, 10))

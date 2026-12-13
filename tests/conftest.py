@@ -9,6 +9,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+# The real name model is a large download; .github/workflows/privacy.yml tests it. Set before config.py is imported.
+os.environ["PII_NAME_MODEL"] = "spacy"
+
 # Test-only credentials, generated per run so no secret-shaped literal is committed.
 BOOTSTRAP_ADMIN_PASSWORD = secrets.token_urlsafe(16)
 

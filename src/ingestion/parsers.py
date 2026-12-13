@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,6 +18,7 @@ from unstructured.partition.auto import partition
 
 from config import Config
 from src.ingestion.chunking import Section, build_chunks, count_tokens, markdown_sections, split_units
+from src.ingestion.names import NameRecognizer
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +59,18 @@ DEFAULT_SPACY_MODEL = os.getenv("PRESIDIO_SPACY_MODEL", "en_core_web_sm")
 _analyzer: AnalyzerEngine | None = None
 _anonymizer: AnonymizerEngine | None = None
 _loaded_model: str | None = None
+_names: NameRecognizer | None = None
 
 
 def init_presidio(
     model_name: str = DEFAULT_SPACY_MODEL, force_reload: bool = False
 ) -> tuple[AnalyzerEngine, AnonymizerEngine]:
-    """Initialize Presidio AnalyzerEngine/AnonymizerEngine fail-closed using a baked-in spaCy model."""
-    global _analyzer, _anonymizer, _loaded_model
+    """Starts Presidio, or raises: without redaction nothing may be stored.
+
+    Presidio needs a spaCy model to split text into words. Names are found by Config.PII_NAME_MODEL, which is much
+    better at it; "spacy" leaves them to the spaCy model (the tests do, to run without a download).
+    """
+    global _analyzer, _anonymizer, _loaded_model, _names
     if not force_reload and _analyzer is not None and _anonymizer is not None and _loaded_model == model_name:
         return _analyzer, _anonymizer
 
@@ -81,7 +88,13 @@ def init_presidio(
     nlp_engine = provider.create_engine()
     analyzer = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
     anonymizer = AnonymizerEngine()
+    names = None
+    if Config.PII_NAME_MODEL != "spacy":
+        names = NameRecognizer()
+        analyzer.registry.remove_recognizer("SpacyRecognizer")
+        analyzer.registry.add_recognizer(names)
 
+    _names = names
     _analyzer = analyzer
     _anonymizer = anonymizer
     _loaded_model = model_name
@@ -107,6 +120,13 @@ BUSINESS_WORDS = frozenset("""
 PII_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN"]
 
 
+def prepare_names(texts: Iterable[str]) -> None:
+    """Optional, for speed: call it with many texts that are about to be redacted one by one."""
+    init_presidio()
+    if _names is not None:
+        _names.prepare(texts)
+
+
 def redact_pii(text: str) -> str:
     """Replaces PII with entity placeholders such as <EMAIL_ADDRESS>; fails closed without Presidio."""
     if not text:
@@ -115,7 +135,7 @@ def redact_pii(text: str) -> str:
 
 
 def _find_pii(text: str) -> list[AnonymizerSpan]:
-    """PII spans in the text. Codes, amounts (M1, 140000) and business phrases are not part of a PERSON."""
+    """PII spans in the text. Codes, amounts (M1, 140000) and known business words are not part of a PERSON."""
     analyzer, _ = init_presidio()
     spans = []
     for found in analyzer.analyze(text=text, entities=PII_ENTITIES, language="en"):
@@ -123,7 +143,8 @@ def _find_pii(text: str) -> list[AnonymizerSpan]:
             spans.append(AnonymizerSpan(found.entity_type, found.start, found.end, found.score))
             continue
         for part in re.finditer(r"[^\s,;|]+(?:\s+[^\s,;|]+)*", _blank_codes(text[found.start:found.end])):
-            if not set(re.findall(r"[^\W_]+", part.group().lower())) <= BUSINESS_WORDS:
+            words = re.findall(r"[^\W_]+", part.group().lower())
+            if not set(words) <= BUSINESS_WORDS and " ".join(words) not in Config.PII_NEVER_NAMES:
                 start = found.start + part.start()
                 spans.append(AnonymizerSpan("PERSON", start, start + len(part.group()), found.score))
     return spans
@@ -218,7 +239,9 @@ class SlackParser(BaseParser):
         for index, thread in enumerate(conversations.values()):
             started = float(thread[0].get("ts", 0))
             day = f", {datetime.fromtimestamp(started, UTC):%Y-%m-%d}" if started else ""
-            units = [self.redact_pii(f"User {m.get('user', 'Unknown')}: {m['text']}") + "\n" for m in thread]
+            lines = [f"User {m.get('user', 'Unknown')}: {m['text']}" for m in thread]
+            prepare_names(lines)
+            units = [self.redact_pii(line) + "\n" for line in lines]
             sections.append(Section(f"[Slack Conversation {index}{day}]", units))
         return build_chunks(sections, validated_groups)
 
@@ -259,6 +282,9 @@ class ExcelCSVParser(BaseParser):
             title += f" - Sheet: {self.redact_pii(sheet)}" if sheet else ""
             # A file without a header row has data in its first line, so column names are redacted too.
             names = [self.redact_pii(str(column)) for column in table.columns]
+            cells_in_context = {f"{name}: {str(value).strip()}" for index, name in enumerate(names)
+                                for value in table.iloc[:, index].unique()}
+            prepare_names([*cells_in_context, *(cell.partition(": ")[2] for cell in cells_in_context)])
             lines: list[str] = []
             for row in table.itertuples(index=False):
                 cells = [

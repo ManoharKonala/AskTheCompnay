@@ -1,4 +1,5 @@
 import os
+import re
 
 # Disable Hugging Face symlinks on Windows to prevent WinError 1314 privilege error
 import huggingface_hub.file_download
@@ -51,6 +52,19 @@ class Config:
     CHUNK_OVERLAP_TOKENS = min(CHUNK_TOKENS // 2, int(os.getenv("CHUNK_OVERLAP_TOKENS", "60")))
     SECTION_TOKENS = max(CHUNK_TOKENS, int(os.getenv("SECTION_TOKENS", "2048")))
     # Reranker score (raw, unbounded) below which a question is refused without calling the LLM.
+    # Names of people are hidden in documents before they are stored. "spacy" uses the small built-in model instead.
+    PII_NAME_MODEL = os.getenv("PII_NAME_MODEL", "gliner-community/gliner_medium-v2.5")
+    # A fixed version of the default model, so that a change on its page cannot change what is hidden.
+    PII_NAME_MODEL_REVISION = os.getenv("PII_NAME_MODEL_REVISION") or (
+        "88c3b98b57ad5e7d66fb209ed61c53f4b1fd05da" if PII_NAME_MODEL == "gliner-community/gliner_medium-v2.5" else None
+    )
+    # Your own products and projects that look like names, such as "Jasmine,Dorvane". They are never hidden.
+    PII_NEVER_NAMES = frozenset(
+        " ".join(re.findall(r"[^\W_]+", word.lower()))
+        for word in os.getenv("PII_NEVER_NAMES", "").split(",")
+        if word.strip()
+    )
+
     MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "-8.0"))
     # A cached answer is reused only for questions closer than this (cosine distance of BGE-M3 vectors).
     SEMANTIC_CACHE_MAX_DISTANCE = float(os.getenv("SEMANTIC_CACHE_MAX_DISTANCE", "0.06"))
