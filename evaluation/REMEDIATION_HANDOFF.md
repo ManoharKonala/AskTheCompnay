@@ -294,6 +294,19 @@ few questions, so recheck it on a larger set.
 - HyDE made no difference to ranking in these runs (recall@1 is 1.0 with and without it). Kept until a larger set is tested.
 - Migration 0002 is now verified on PostgreSQL with existing rows (upgrade, downgrade, upgrade).
 
+### The large set
+
+`tests/large_set.py` generates a made-up company: 312 documents and 195 questions, of which 57 are held out (whole
+families of questions, reported only as totals). `python -m tests.large_report --design app` scores chunking and search;
+`--answers` also asks the LLM. `.github/workflows/large_set.yml` runs four chunking designs (`tests/chunk_designs.py`).
+
+Rule for choosing a design, written before the first run: the app's design stays unless another one gets the needed text
+into the prompt for at least 6 more open questions, net, and for at least as many held-out ones. Between designs that
+close, the one with the shorter prompt wins, because prompts decide answer time and cost.
+
+Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
+no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
+
 Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
 Docker Compose stack (commands in section 7), and the Docker image build with the new lock:
 `docker compose build api`.
