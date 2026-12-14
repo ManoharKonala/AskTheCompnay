@@ -332,6 +332,18 @@ The second run (8fbdae8), with sizes that took effect, 130 open and 54 held-out 
 `app`. It is not adopted yet, because `whole` has no result and it solves only 2 of the 8 open `long_scope_only`
 questions. The third run repeats `app`, `document` and `whole` (in four parts) with the new privacy filter.
 
+The third run (0cb1680), all with the first GLiNER labels, which lost 6 open and 10 held-out facts in every design:
+
+| Design | Open | Held out | Median prompt | Median search (4 CPU cores) |
+|---|---|---|---|---|
+| `app` | 108 | 36 | 721 tokens | 33 s |
+| `document` | 117 | 41 | 1715 tokens | 58 s |
+| `whole` | 124 | 44 | 2733 to 3550 tokens | 132 to 259 s |
+
+By the rule, `whole` wins: 16 open and 8 held-out questions more than `app`, 7 and 3 more than `document`. It read every
+fact that the filter had left. Its cost is the prompt and the reranker, which scores 20 candidates of up to 2048 tokens.
+The top 5 before reranking already held all of them, so fewer candidates may cut that time. Not adopted yet.
+
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
 
@@ -354,6 +366,24 @@ projects that carry a person's first name (Jasmine, Robin): list those in `PII_N
 European test set in Latin script; names in Hindi, Arabic or Chinese script and lower-case names are not measured.
 The filter as built into the app was then run with the real model (0cb1680): the same 590/594 and 588/614, in 171
 seconds. All nine models were compared on this one set, so expect somewhat lower scores on a customer's documents.
+
+That set was too easy on one point. On the large set the same filter hid people in general (full-time employees, safety
+officer, Quality Inspector) and lost 16 facts (6 open, 10 held out), against 7 with spaCy. The privacy set now has job
+titles, groups of people and names after a title, and `--large-set` counts what is hidden in documents that name nobody.
+GLiNER finds what its labels describe, so the labels were compared (2e9a772):
+
+| Labels | Names hidden | Words kept | Hidden in the large set | Facts lost |
+|---|---|---|---|---|
+| "person" | 695/702 | 656/758 | 4020 | 16 |
+| "person" + job title | 696/702 | 715/758 | 2235 | 10 |
+| "person" + job title + group of people | 697/702 | 730/758 | 2166 | 3 |
+| "person name" | 695/702 | 665/758 | 1972 | 3 |
+| "person name" + job title + group of people | 698/702 | 707/758 | 360 | 0 |
+| **"first name or last name of a person" + both** | **696/702** | **713/758** | **47** | **0** |
+
+The last one is in `src/ingestion/names.py`. It hides a few more places and projects that are also names (Salem, Jasmine)
+than the "person" labels with both additions do.
+
 Documents stored before this change were filtered by the old model: ingest them again.
 
 Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
