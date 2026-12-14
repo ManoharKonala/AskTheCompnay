@@ -2,21 +2,26 @@
 
     python -m tests.privacy_report                             # the filter as configured
     python -m tests.privacy_report --finder en_core_web_lg dslim/bert-base-NER gliner:urchade/gliner_multi_pii-v1
+    python -m tests.privacy_report --labels titles --large-set
 
-A finder is an installed spaCy model, a token classification model from Hugging Face, or a GLiNER model. "a+b" hides
-what either of the two takes for a person.
+--large-set also parses tests/large_set.py, which names nobody: everything hidden there is a mistake. --labels tries
+other labels for the GLiNER model of the app. A finder is an installed spaCy model, a token classification model from
+Hugging Face, or a GLiNER model. "a+b" hides what either of the two takes for a person.
 
 Both numbers matter: a missed name is a privacy breach, and a hidden word is an answer that nobody can find again.
 Held-out names and words are only reported as totals.
 """
 import argparse
 import json
+import os
 import sys
+import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-from tests.privacy_set import LABELS, NAME_COLUMNS, NAME_TEXTS, WORD_TEXTS, names, words
+from tests.privacy_set import LABELS, NAME_COLUMNS, NAME_TEXTS, PEOPLE, WORD_TEXTS, names, words
 from tests.quality_report import annotate
 
 
@@ -40,7 +45,7 @@ def run(redact: Callable[[str], str], redact_cell: Callable[[str, str], str], he
                          "good": not shown_parts(name, text), "text": text})
     for kind, column, word in words(held_out):
         for place, template in WORD_TEXTS.items():
-            if place == "labelled" and kind not in LABELS:
+            if (place == "labelled" and kind not in LABELS) or (place == "rule" and kind not in PEOPLE):
                 continue
             text = redact(template.format(x=word, kind=LABELS.get(kind)))
             good = word in text
@@ -112,6 +117,72 @@ def use_finder(find: Finder, parsers: Any) -> None:
     analyzer.registry.add_recognizer(NameFinder(supported_entities=["PERSON"], name="NameFinder"))
 
 
+THINGS = ["location", "organization", "product", "project", "software", "event", "department"]
+# The first label is the one that gets hidden. The others are there to take what is not a name.
+LABEL_SETS = {
+    "titles": ["person", "job title", *THINGS],
+    "groups": ["person", "job title", "group of people", *THINGS],
+    "name": ["person name", *THINGS],
+    "name-groups": ["person name", "job title", "group of people", *THINGS],
+    "full": ["first name or last name of a person", "job title", "group of people", *THINGS],
+}
+
+
+def use_labels(labels: list[str], parsers: Any) -> None:
+    """Asks the app's own recognizer for other labels."""
+    from src.ingestion import names as names_module
+
+    parsers.init_presidio(force_reload=True)
+    model, names_module.LABELS = parsers._names.model, labels
+    inference = model.inference
+
+    def renamed(texts: list[str], wanted: list[str], **options: Any) -> list[list[dict[str, Any]]]:
+        return [[{**e, "label": "person" if e["label"] == labels[0] else "other"} for e in found]
+                for found in inference(texts, wanted, **options)]
+
+    model.inference = renamed
+
+
+def measure_large_set(title: str, parsers: Any) -> None:
+    """What the filter hides in documents that name nobody, and which facts that costs."""
+    from tests.large_report import worst_rank
+    from tests.large_set import build
+
+    company = build()
+    hidden: Counter[str] = Counter()
+    mask = parsers._mask
+
+    def remember(text: str, spans: list[Any]) -> str:
+        hidden.update(text[span.start:span.end] for span in spans)
+        return mask(text, spans)
+
+    for_held_out = {source for q in company.questions if q.held_out for source, _ in q.evidence}
+    types = {"confluence": parsers.ConfluenceParser(), "slack": parsers.SlackParser(),
+             "excel": parsers.ExcelCSVParser()}
+    chunks, mistakes = [], {"open": Counter[str](), "held-out": Counter[str]()}
+    parsers._mask = remember
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            for doc in company.docs:
+                path = os.path.join(scratch, doc.name)
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(doc.text)
+                hidden.clear()
+                parts = types[doc.source_type].parse(path, allowed_groups=doc.groups, filename=doc.name)
+                chunks += [{"filename": doc.name, "text": part["text_content"]} for part in parts]
+                mistakes["held-out" if doc.name in for_held_out else "open"].update(hidden)
+    finally:
+        parsers._mask = mask
+    lost = [q for q in company.questions if q.evidence and any(
+        worst_rank(chunks, q._replace(evidence=[e])) is None for e in q.evidence)]
+    annotate(f"{title}: large set", {
+        **{f"hidden in {part} documents": sum(found.values()) for part, found in mistakes.items()},
+        "open facts lost": [q.question for q in lost if not q.held_out],
+        "held-out facts lost": sum(q.held_out for q in lost),
+        "most hidden": dict(mistakes["open"].most_common(40)),
+    })
+
+
 def measure(title: str, parsers: Any) -> list[dict[str, Any]]:
     started = time.monotonic()
     opened, held = (run(parsers.redact_pii, parsers.redact_cell, held_out) for held_out in (False, True))
@@ -128,16 +199,22 @@ def measure(title: str, parsers: Any) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Names caught and business words hidden by the privacy filter")
     parser.add_argument("--finder", nargs="+", help="models to compare; default: the filter as configured")
+    parser.add_argument("--labels", nargs="+", choices=sorted(LABEL_SETS), help="labels to try with the app's model")
+    parser.add_argument("--large-set", action="store_true", help="also count what is hidden in tests/large_set.py")
     parser.add_argument("--json", help="write every row to this file")
     args = parser.parse_args(argv)
 
     from src.ingestion import parsers
 
     report = {}
-    for name in args.finder or ["configured"]:
-        if name != "configured":
+    for name in args.finder or args.labels or ["configured"]:
+        if args.finder:
             use_finder(make_finder(name), parsers)
+        elif args.labels:
+            use_labels(LABEL_SETS[name], parsers)
         report[name] = measure(name, parsers)
+        if args.large_set:
+            measure_large_set(name, parsers)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=1, ensure_ascii=False)

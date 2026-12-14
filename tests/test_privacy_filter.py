@@ -108,3 +108,24 @@ def test_long_text_is_put_back_together_exactly():
     text = "One sentence here. " * 400
 
     assert "".join(names_module.cut_text(text, names_module.MAX_TOKENS)) == text
+
+
+def test_the_large_set_report_counts_hidden_words_and_lost_facts(gliner, monkeypatch):
+    def hide_groups(texts, labels, batch_size):
+        return [[{"start": text.index(word), "end": text.index(word) + len(word), "score": 0.9, "label": "name"}
+                 for word in ("Full-time employees",) if word in text] for text in texts]
+
+    gliner.inference = hide_groups
+    noted = {}
+    monkeypatch.setattr(report, "annotate", lambda title, data, *_: noted.update({title: data}))
+    company = build()
+    few = SimpleNamespace(docs=[doc for doc in company.docs if doc.name.startswith("annual_leave")],
+                          questions=[q for q in company.questions if "paid annual leave" in q.question])
+    monkeypatch.setattr("tests.large_set.build", lambda: few)
+    monkeypatch.setattr(names_module, "LABELS", names_module.LABELS)  # put back after the test
+    report.use_labels(["name", "other"], parsers)
+    report.measure_large_set("test", parsers)
+
+    result = noted["test: large set"]
+    assert result["most hidden"]["Full-time employees"] > 0
+    assert "How many days of paid annual leave do employees in India get?" in result["open facts lost"]

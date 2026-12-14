@@ -65,6 +65,16 @@ WORDS = {
         "Maplewood Packaging", "Orbis Freight", "Harlow Instruments", "Vantage Foods", "Delmar Plastics",
         "Pinnacle Tools", "Sterling Labels", "Monarch Glass", "Cobalt Systems", "Hartmann Pumps",
     ]),
+    # People in general. A model that looks for "a person" hides these too, and with them who a rule is for.
+    "job title": ("Position", [
+        "Forklift Driver", "Payroll Clerk", "Scrum Master", "Night Nurse", "Packaging Operator", "Chief Accountant",
+        "Sales Representative", "Maintenance Technician", "Truck Driver", "Assistant Controller", "Welder",
+        "Lead Chemist",
+    ]),
+    "group of people": ("Applies to", [
+        "Temporary staff", "Night workers", "Pregnant women", "Shareholders", "Newcomers", "Apprentices", "Interns",
+        "Trainees", "Seasonal workers", "Retired colleagues", "Parents", "Subcontractors",
+    ]),
     "date": ("Month", ["April", "June", "August", "Diwali", "Easter", "Eid", "Christmas", "Monday"]),
 }
 
@@ -76,6 +86,8 @@ NAME_TEXTS = {
     "heading": "Interview with {x}",
     "list": "- {x} (night shift)",
     "signature": "Kind regards,\n{x}",
+    "after a title": "The Lead Pharmacist {x} signed the batch record.",
+    "among groups": "Interns and trainees report to {x} during the first month.",
     "first name": "User U117: Thanks {first}, that works for me.",
 }
 NAME_COLUMNS = ["Employee", "Contact", "Approved by", "Remarks"]
@@ -84,9 +96,11 @@ WORD_TEXTS = {
     "start of sentence": "{x} is on the agenda until 14:20, see the plan.",
     "chat": "User U104: any news about {x}? I need it today",
     "heading": "{x}",
+    "rule": "Requests are entered in the portal. {x} receive 12 days per year. Wrong details delay the request.",
     "labelled": "First came {kind} {x}. The slides will be shared after the meeting.",
 }
 # Only said of things that people label this way.
+PEOPLE = ("job title", "group of people")  # the only kinds that can receive something, as in "rule"
 LABELS = {"place": "site", "product": "product", "project": "project", "tool": "system", "company": "supplier"}
 
 
