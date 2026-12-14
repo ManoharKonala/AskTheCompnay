@@ -298,7 +298,7 @@ few questions, so recheck it on a larger set.
 
 `tests/large_set.py` generates a made-up company: 348 documents and 207 questions, of which 61 are held out (whole
 families of questions, reported only as totals). `python -m tests.large_report --design app` scores chunking and search;
-`--answers` also asks the LLM. `.github/workflows/large_set.yml` runs five chunking designs (`tests/chunk_designs.py`).
+`--answers` also asks the LLM. `.github/workflows/large_set.yml` runs the chunking designs (`tests/chunk_designs.py`).
 
 Rule for choosing a design, written before the first run: the app's design stays unless another one gets the needed text
 into the prompt for at least 6 more open questions, net, and for at least as many held-out ones. Between designs that
@@ -317,6 +317,20 @@ the set as it was then (122 open and 50 held-out answerable questions, needed te
 The whole difference is one kind of question: policies that name their country only in the scope section. Those
 policies were short enough to fit in one 400-token chunk, which favours `document`. So 36 policies of about 1,350 tokens
 with 12 questions (`long_scope_only`) were added before the second run; the rule above did not change.
+
+The second run (8fbdae8), with sizes that took effect, 130 open and 54 held-out answerable questions:
+
+| Design | Open | Held out | Median prompt | Median search (4 CPU cores) |
+|---|---|---|---|---|
+| `app` | 110 | 43 | 710 tokens | 50 s |
+| `semantic` | 110 | 43 | 710 tokens | 49 s |
+| `large` (2048-token chunks) | 110 | 43 | 730 tokens | 46 s |
+| `document` | 120 | 49 | 1688 tokens | 56 s |
+| `whole` (2048 tokens across headings) | not finished: stopped at the 5 h 50 min limit | | | |
+
+`app`, `large` and `semantic` read the needed text for exactly the same open questions. By the rule, `document` beats
+`app`. It is not adopted yet, because `whole` has no result and it solves only 2 of the 8 open `long_scope_only`
+questions. The third run repeats `app`, `document` and `whole` (in four parts) with the new privacy filter.
 
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
