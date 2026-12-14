@@ -352,6 +352,8 @@ no PDF or Word files in it. It compares designs; it does not predict the score o
 The last one is now the default (`PII_NAME_MODEL`, Apache 2.0, 834 MB). What it still hides by mistake are mostly
 projects that carry a person's first name (Jasmine, Robin): list those in `PII_NEVER_NAMES`. It is an English and
 European test set in Latin script; names in Hindi, Arabic or Chinese script and lower-case names are not measured.
+The filter as built into the app was then run with the real model (0cb1680): the same 590/594 and 588/614, in 171
+seconds. All nine models were compared on this one set, so expect somewhat lower scores on a customer's documents.
 Documents stored before this change were filtered by the old model: ingest them again.
 
 Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
