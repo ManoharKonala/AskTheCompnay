@@ -62,7 +62,7 @@ class Company:
     """Builds the documents, then the questions from the values used in them."""
 
     def __init__(self) -> None:
-        self.rng = random.Random(SEED)  # nosec B311 - test data, not security
+        self.rng = random.Random(SEED)
         self.docs: list[Doc] = []
         self.old_docs: list[Doc] = []  # earlier versions of files in `docs`, uploaded first
         self.questions: list[Question] = []

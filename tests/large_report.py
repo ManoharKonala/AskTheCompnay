@@ -270,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Chunking, search and answers on the large made-up set")
     parser.add_argument("--design", choices=sorted(SETTINGS), default="app")
     parser.add_argument("--answers", action="store_true", help="also ask the LLM (slow)")
-    parser.add_argument("--shard", default="1/1", help="which part of the questions to answer, such as 2/6")
+    parser.add_argument("--shard", default="1/1", help="which part of the questions to ask, such as 2/6")
     parser.add_argument("--limit", type=int, default=5, help="results per question (/query uses 5)")
     parser.add_argument("--llm-timeout", type=float, default=1500.0, help="seconds per LLM call")
     parser.add_argument("--json", help="write every row to this file")
@@ -307,13 +307,14 @@ def main(argv: list[str] | None = None) -> int:
         "ingestion_minutes": round((time.monotonic() - started) / 60, 1),
     }
 
+    part, parts = (int(n) for n in args.shard.split("/"))
+    questions = company.questions[part - 1 :: parts]
     if args.answers:
-        part, parts = (int(n) for n in args.shard.split("/"))
         annotate("Corpus", corpus)
-        rows = answer_rows(search, company.questions[part - 1 :: parts], args.llm_timeout, args.limit)
+        rows = answer_rows(search, questions, args.llm_timeout, args.limit)
         report_answers(rows)
     else:
-        rows = search_rows(search, company.questions, chunks, args.limit)
+        rows = search_rows(search, questions, chunks, args.limit)
         tokens, seconds = sorted(r["prompt_tokens"] for r in rows), sorted(r["seconds"] for r in rows)
         corpus |= {
             "median_prompt_tokens": tokens[len(tokens) // 2],
