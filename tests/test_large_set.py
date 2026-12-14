@@ -169,6 +169,7 @@ def test_semantic_design_loses_no_text(tmp_path):
 
 @pytest.mark.parametrize("design", ["app", "document", "semantic"])
 def test_full_run_on_part_of_the_set(monkeypatch, design):
+    monkeypatch.setattr(report, "FEWER_CANDIDATES", (1, 20))
     import src.db.connection as db
     import src.ingestion.pipeline as pipeline_module
     import src.retrieval.search as search_module
@@ -198,4 +199,6 @@ def test_full_run_on_part_of_the_set(monkeypatch, design):
     assert [(row["question"], row["leaks"], row["stale"]) for row in rows if row["leaks"] or row["stale"]] == []
     summary = report.search_summary(rows)
     assert summary["lost"] == 0 and summary["read"].split("/")[0] != "0"
+    fewer = summary["read with fewer reranked"]
+    assert fewer[1] < fewer[20] == sum(row["answerable"] and row["read"] for row in rows), "the app reranks 20"
     report.report_search(rows)

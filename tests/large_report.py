@@ -30,6 +30,8 @@ LARGE = {"CHUNK_TOKENS": "2048", "CHUNK_OVERLAP_TOKENS": "300", "SECTION_TOKENS"
 # The designs are described in tests/chunk_designs.py. config.py reads the sizes once, when it is first imported, so
 # nothing above may import the app: main() sets them first and then checks that they arrived.
 SETTINGS = {"app": SMALL, "large": LARGE, "whole": LARGE, "document": SMALL, "semantic": SMALL}
+# The app reranks 20 candidates, and that takes most of the search time. Would the prompt be as good with only these?
+FEWER_CANDIDATES = (5, 8, 10, 15)
 STAGES = ("dense", "sparse", "hybrid", "reranked")
 _BLOCK = re.compile(
     r'<document index="\d+" source="(.*?)">\n<untrusted_content>\n(.*?)\n</untrusted_content>\n</document>', re.DOTALL
@@ -126,7 +128,13 @@ def search_rows(
     from src.retrieval.llm import LLMService
 
     ranked: list[dict[str, Any]] = []
-    read_sections = search_module.read_sections
+    found: list[Any] = []  # ids in the order of the hybrid search, before reranking
+    read_sections, drop_repeats = search_module.read_sections, search_module.drop_repeats
+
+    def remember_order(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        kept = drop_repeats(candidates)
+        found[:] = [c["id"] for c in kept]
+        return kept
 
     def remember(candidates: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
         ranked[:] = [dict(c) for c in candidates]
@@ -134,6 +142,7 @@ def search_rows(
 
     tokenizer = search.pipeline.model.tokenizer
     search._llm_service, search_module.read_sections = NoHyde(), remember
+    search_module.drop_repeats = remember_order
     rows = []
     try:
         for i, question in enumerate(questions, 1):
@@ -161,11 +170,16 @@ def search_rows(
                 )
                 row["ranks"] = {**first_stages(search, question), "reranked": worst_rank(ranked, question)}
                 row["read"] = worst_rank(prompt_blocks(prompt), question) is not None
+                row["read_with"] = {}
+                for count in FEWER_CANDIDATES:
+                    few = [dict(c) for c in ranked if c["id"] in found[:count]]
+                    shorter, _, _ = LLMService._answer_prompts(question.question, read_sections(few, limit))
+                    row["read_with"][count] = worst_rank(prompt_blocks(shorter), question) is not None
             rows.append(row)
             if i % 20 == 0:
                 print(f"{i} questions searched", flush=True)
     finally:
-        search_module.read_sections = read_sections
+        search_module.read_sections, search_module.drop_repeats = read_sections, drop_repeats
     return rows
 
 
@@ -178,6 +192,7 @@ def search_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "read": f"{sum(r['read'] for r in scored)}/{total}",
+        "read with fewer reranked": {n: sum(r["read_with"][n] for r in scored) for n in FEWER_CANDIDATES},
         "lost": sum(r["lost"] for r in scored),
         **{stage: {f"top {k}": within(stage, k) for k in (1, 5, 20)} for stage in STAGES},
     }
