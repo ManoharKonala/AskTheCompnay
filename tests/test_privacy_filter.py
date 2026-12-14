@@ -45,7 +45,7 @@ class FakeGLiNER:
 
     def inference(self, texts, labels, batch_size):
         self.calls.append(list(texts))
-        known = {"Suresh Reddy": "person", "Jasmine": "person", "Cork": "location"}
+        known = {"Suresh Reddy": labels[0], "Jasmine": labels[0], "Cork": "location", "group: D": labels[0]}
         return [[{"start": text.index(word), "end": text.index(word) + len(word), "score": 0.9, "label": label}
                  for word, label in known.items() if word in text] for text in texts]
 
@@ -81,6 +81,10 @@ def test_own_products_can_be_excluded(gliner, monkeypatch):
 
     monkeypatch.setattr(Config, "PII_NEVER_NAMES", frozenset({"jasmine"}))
     assert parsers.redact_pii("Project Jasmine starts.") == "Project Jasmine starts."
+
+
+def test_a_single_letter_is_not_a_name(gliner):
+    assert parsers.redact_cell("Bonus group", "D") == "D"
 
 
 def test_a_table_is_checked_in_one_go(gliner, tmp_path):

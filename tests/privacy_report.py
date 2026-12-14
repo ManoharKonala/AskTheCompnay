@@ -84,10 +84,11 @@ def make_finder(name: str) -> Finder:
     if name.startswith("gliner:"):
         from gliner import GLiNER
 
-        labels = ["person", "location", "organization", "product", "project", "software", "event", "department"]
+        from src.ingestion.names import LABELS
+
         gliner = GLiNER.from_pretrained(name.removeprefix("gliner:"))
-        return lambda text: [(e["start"], e["end"], e["score"]) for e in gliner.predict_entities(text, labels)
-                             if e["label"] == "person"]
+        return lambda text: [(e["start"], e["end"], e["score"]) for e in gliner.predict_entities(text, LABELS)
+                             if e["label"] == LABELS[0]]
     if "/" in name:
         from transformers import pipeline
 
@@ -118,29 +119,21 @@ def use_finder(find: Finder, parsers: Any) -> None:
 
 
 THINGS = ["location", "organization", "product", "project", "software", "event", "department"]
-# The first label is the one that gets hidden. The others are there to take what is not a name.
+# What was tried before src/ingestion/names.py got its labels. The first label is the one that gets hidden.
 LABEL_SETS = {
+    "plain": ["person", *THINGS],
     "titles": ["person", "job title", *THINGS],
     "groups": ["person", "job title", "group of people", *THINGS],
     "name": ["person name", *THINGS],
     "name-groups": ["person name", "job title", "group of people", *THINGS],
-    "full": ["first name or last name of a person", "job title", "group of people", *THINGS],
 }
 
 
 def use_labels(labels: list[str], parsers: Any) -> None:
-    """Asks the app's own recognizer for other labels."""
     from src.ingestion import names as names_module
 
+    names_module.LABELS = labels
     parsers.init_presidio(force_reload=True)
-    model, names_module.LABELS = parsers._names.model, labels
-    inference = model.inference
-
-    def renamed(texts: list[str], wanted: list[str], **options: Any) -> list[list[dict[str, Any]]]:
-        return [[{**e, "label": "person" if e["label"] == labels[0] else "other"} for e in found]
-                for found in inference(texts, wanted, **options)]
-
-    model.inference = renamed
 
 
 def measure_large_set(title: str, parsers: Any) -> None:

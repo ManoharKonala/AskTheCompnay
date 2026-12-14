@@ -143,11 +143,17 @@ def _find_pii(text: str) -> list[AnonymizerSpan]:
             spans.append(AnonymizerSpan(found.entity_type, found.start, found.end, found.score))
             continue
         for part in re.finditer(r"[^\s,;|]+(?:\s+[^\s,;|]+)*", _blank_codes(text[found.start:found.end])):
-            words = re.findall(r"[^\W_]+", part.group().lower())
-            if not set(words) <= BUSINESS_WORDS and " ".join(words) not in Config.PII_NEVER_NAMES:
+            if _may_be_name(part.group()):
                 start = found.start + part.start()
                 spans.append(AnonymizerSpan("PERSON", start, start + len(part.group()), found.score))
     return spans
+
+
+def _may_be_name(text: str) -> bool:
+    """No for a single letter ("Bonus group: D"), for known business words and for the customer's own words."""
+    words = re.findall(r"[^\W_]+", text.lower())
+    return (any(len(word) > 1 for word in words) and not set(words) <= BUSINESS_WORDS
+            and " ".join(words) not in Config.PII_NEVER_NAMES)
 
 
 def _blank_codes(text: str) -> str:
@@ -171,7 +177,8 @@ def redact_cell(header: str, value: str) -> str:
     spans = _find_pii(value)
     for span in _find_pii(prefix + value):
         start, end = max(span.start - len(prefix), 0), span.end - len(prefix)
-        if end > start:
+        # A name may have been found across the column name and the value: then only this part of it counts.
+        if end > start and (span.entity_type != "PERSON" or _may_be_name(value[start:end])):
             spans.append(AnonymizerSpan(span.entity_type, start, end, span.score))
     return _mask(value, spans)
 
