@@ -21,13 +21,21 @@ concurrency:
 
 jobs:
   search:
-    name: Large set, ${{ matrix.design }}
+    name: Large set, ${{ matrix.design }} ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        design: [app, large, whole, document, semantic]
+        # "large" and "semantic" found the same as "app" question by question (evaluation/REMEDIATION_HANDOFF.md), so
+        # they are not run again. "whole" does not fit into one job: its chunks take longest to rerank.
+        include:
+          - { design: app, shard: 1/1 }
+          - { design: document, shard: 1/1 }
+          - { design: whole, shard: 1/4 }
+          - { design: whole, shard: 2/4 }
+          - { design: whole, shard: 3/4 }
+          - { design: whole, shard: 4/4 }
     env:
       APP_ENV: dev
       POSTGRES_USER: askthecompany
@@ -67,7 +75,7 @@ jobs:
       - name: Run the report
         run: |
           set -o pipefail
-          python -m tests.large_report --design ${{ matrix.design }} --json large.json 2>&1 | tee large.log
+          python -m tests.large_report --design ${{ matrix.design }} --shard ${{ matrix.shard }} --json large.json 2>&1 | tee large.log
       - name: Show the last log lines on failure
         if: failure()
         run: |
@@ -77,7 +85,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: large-set-${{ matrix.design }}
+          name: large-set-${{ matrix.design }}-${{ strategy.job-index }}
           path: |
             large.json
             large.log
