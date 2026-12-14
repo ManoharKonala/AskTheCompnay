@@ -344,6 +344,10 @@ By the rule, `whole` wins: 16 open and 8 held-out questions more than `app`, 7 a
 fact that the filter had left. Its cost is the prompt and the reranker, which scores 20 candidates of up to 2048 tokens.
 The top 5 before reranking already held all of them, so fewer candidates may cut that time. Not adopted yet.
 
+The fourth run uses the final name labels. For each question it also builds the prompt as if only the first 5, 8, 10 or
+15 candidates had been reranked. Rule, written before that run: take the smallest number that reads at most one open
+question and no held-out question fewer than 20 candidates do.
+
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
 
@@ -381,7 +385,8 @@ GLiNER finds what its labels describe, so the labels were compared (2e9a772):
 | "person name" + job title + group of people | 698/702 | 707/758 | 360 | 0 |
 | **"first name or last name of a person" + both** | **696/702** | **713/758** | **47** | **0** |
 
-The last one is in `src/ingestion/names.py`. It hides a few more places and projects that are also names (Salem, Jasmine)
+The last one is in `src/ingestion/names.py`. With one more rule (a single letter is not a name), the app's own filter
+scored the same on names and words, hid 12 words in the large set and lost no fact (ee63e57). It hides a few more places and projects that are also names (Salem, Jasmine)
 than the "person" labels with both additions do.
 
 Documents stored before this change were filtered by the old model: ingest them again.
