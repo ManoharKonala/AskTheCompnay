@@ -72,6 +72,14 @@ jobs:
         run: |
           pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
           python -m spacy download en_core_web_sm
+      - name: Download the name model
+        # Hugging Face answers 429 when many jobs ask at once. Once downloaded, the app uses the local copy.
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            python -c "from src.ingestion.names import NameRecognizer; NameRecognizer()" && exit 0
+            sleep $((attempt * 30 + RANDOM % 30))
+          done
+          exit 1
       - name: Run the report
         run: |
           set -o pipefail
