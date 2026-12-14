@@ -20,9 +20,13 @@ concurrency:
 
 jobs:
   names:
-    name: Names, app
+    name: Names, ${{ matrix.run }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ["app", "--labels titles", "--labels groups", "--labels name", "--labels name-groups", "--labels full"]
     steps:
       - uses: actions/checkout@v4
       - name: Install system packages
@@ -41,7 +45,7 @@ jobs:
       - name: Run the report
         run: |
           set -o pipefail
-          python -W ignore -m tests.privacy_report 2>privacy.log | tee report.txt
+          python -W ignore -m tests.privacy_report ${{ matrix.run != 'app' && matrix.run || '' }} --large-set 2>privacy.log | tee report.txt
       - name: Show the last log lines on failure
         if: failure()
         run: |
