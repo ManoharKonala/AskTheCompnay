@@ -1,6 +1,6 @@
 import os
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 # Disable Hugging Face symlinks on Windows to prevent WinError 1314 privilege error
 import huggingface_hub.file_download
@@ -157,22 +157,22 @@ class Config:
         if cls.APP_ENV == "dev":
             return
 
+        def weak(secret: str | None) -> bool:
+            """Missing, a known default, or a placeholder copied from .env.example."""
+            return not secret or secret in cls._INSECURE_DEFAULTS or secret.startswith("<")
+
         errors = []
-        if not cls.JWT_SECRET or cls.JWT_SECRET in cls._INSECURE_DEFAULTS or len(cls.JWT_SECRET) < 16:
+        if weak(cls.JWT_SECRET) or len(cls.JWT_SECRET) < 16:
             errors.append("JWT_SECRET")
-        if not cls.POSTGRES_PASSWORD or cls.POSTGRES_PASSWORD in cls._INSECURE_DEFAULTS:
-            errors.append("POSTGRES_PASSWORD")
-        if not cls.MINIO_ACCESS_KEY or cls.MINIO_ACCESS_KEY in cls._INSECURE_DEFAULTS:
-            errors.append("MINIO_ACCESS_KEY")
-        if not cls.MINIO_SECRET_KEY or cls.MINIO_SECRET_KEY in cls._INSECURE_DEFAULTS:
-            errors.append("MINIO_SECRET_KEY")
-        if not cls.QDRANT_API_KEY or cls.QDRANT_API_KEY in cls._INSECURE_DEFAULTS:
-            errors.append("QDRANT_API_KEY")
-        if not urlsplit(cls.REDIS_URL).password or cls.REDIS_PASSWORD in cls._INSECURE_DEFAULTS:
+        for name in ("POSTGRES_PASSWORD", "QDRANT_API_KEY", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY"):
+            if weak(getattr(cls, name)):
+                errors.append(name)
+        if weak(unquote(urlsplit(cls.REDIS_URL).password or "")):
             errors.append("REDIS_PASSWORD")
-        admin_password = cls.BOOTSTRAP_ADMIN_PASSWORD
-        if not cls.BOOTSTRAP_ADMIN_USER or not admin_password or admin_password in cls._INSECURE_DEFAULTS:
+        if not cls.BOOTSTRAP_ADMIN_USER or weak(cls.BOOTSTRAP_ADMIN_PASSWORD):
             errors.append("BOOTSTRAP_ADMIN_USER/BOOTSTRAP_ADMIN_PASSWORD")
+        if not cls.COOKIE_SECURE:
+            errors.append("COOKIE_SECURE (must be true, or the login is sent over plain HTTP)")
         if "*" in cls.CORS_ORIGINS:
             errors.append("CORS_ORIGINS (wildcard '*' disallowed with credentials)")
 

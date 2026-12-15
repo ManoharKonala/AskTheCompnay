@@ -13,3 +13,6 @@ frontend/out/
 
 frontend/next-env.d.ts
 frontend/tsconfig.tsbuildinfo
+
+# TLS certificates for Caddy
+certs/

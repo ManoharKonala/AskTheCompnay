@@ -1,0 +1,22 @@
+# HTTPS in front of the app: https://APP_DOMAIN is the web app, https://APP_DOMAIN/api the API.
+{$APP_DOMAIN:localhost} {
+	tls {$CADDY_TLS:internal}
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	# Metrics are for Prometheus, inside the Docker network.
+	respond /api/metrics 404
+
+	handle_path /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

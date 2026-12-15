@@ -259,3 +259,25 @@ def test_the_worker_refuses_too_and_does_not_try_again(db_session, tmp_path, mon
     failed = db_session.query(FailedIngestion).one()
     assert (failed.retry_count, failed.allowed_groups) == (0, ["Finance"])
     assert db_session.query(Document).filter(Document.is_active == 1).count() == 1
+
+
+# ---- F-051: HTTPS ----
+
+def test_caddy_serves_https_hides_the_metrics_and_passes_real_addresses():
+    caddyfile = (ROOT / "Caddyfile").read_text(encoding="utf-8")
+
+    assert "443:443" in COMPOSE["services"]["caddy"]["ports"]
+    assert "respond /api/metrics 404" in caddyfile and "Strict-Transport-Security" in caddyfile
+    assert "--proxy-headers" in COMPOSE["services"]["api"]["command"], "or all users share one rate limit"
+
+
+@pytest.mark.parametrize("name, value, error", [
+    ("QDRANT_API_KEY", "<your_qdrant_api_key>", "QDRANT_API_KEY"),
+    ("REDIS_URL", "redis://:%3Cyour_redis_password%3E@redis:6379", "REDIS_PASSWORD"),
+    ("JWT_SECRET", "<your_jwt_secret>", "JWT_SECRET"),
+    ("COOKIE_SECURE", False, "COOKIE_SECURE"),
+])
+def test_production_refuses_placeholders_and_insecure_cookies(production, monkeypatch, name, value, error):
+    monkeypatch.setattr(Config, name, value)
+    with pytest.raises(RuntimeError, match=error):
+        Config.validate_runtime_secrets()

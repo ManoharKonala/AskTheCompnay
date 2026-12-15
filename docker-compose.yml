@@ -1,5 +1,5 @@
 # Ports are published on this machine only (127.0.0.1). Docker opens published ports past the host's firewall, so
-# do not remove the address.
+# do not remove the address. Other people reach the app through HTTPS: docker compose --profile https up -d
 
 # Shared settings for the Langfuse v4 web and worker containers (LLM tracing, optional).
 x-langfuse-env: &langfuse-env
@@ -236,7 +236,9 @@ services:
   # ==========================================
   api:
     build: .
-    command: uvicorn src.main:app --host 0.0.0.0 --port 8000
+    # Behind Caddy every request comes from Caddy; the rate limits need the real address. Only Caddy (and this
+    # machine) can reach the port, and Caddy replaces the header, so it can be trusted.
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*'
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -336,6 +338,25 @@ services:
       retries: 3
     restart: always
 
+  # The only service that other machines can reach.
+  caddy:
+    image: caddy:2.8.4-alpine
+    profiles: ["https"]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-localhost}
+      CADDY_TLS: ${CADDY_TLS:-internal}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+      - caddy_data:/data
+    depends_on:
+      - api
+      - frontend
+    restart: always
+
   streamlit:
     build: .
     command: streamlit run src/app.py --server.port 8501 --server.address 0.0.0.0
@@ -357,6 +378,7 @@ services:
     restart: always
 
 volumes:
+  caddy_data:
   qdrant_data:
   postgres_data:
   redis_data:
