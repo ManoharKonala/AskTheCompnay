@@ -39,7 +39,12 @@ def init_postgres():
 # ==========================================
 qdrant_client: QdrantClient | None
 try:
-    qdrant_client = QdrantClient(host=Config.QDRANT_HOST, port=Config.QDRANT_PORT)
+    qdrant_client = QdrantClient(
+        host=Config.QDRANT_HOST,
+        port=Config.QDRANT_PORT,
+        api_key=Config.QDRANT_API_KEY or None,
+        https=Config.QDRANT_HTTPS,  # would otherwise turn on with the key
+    )
 except Exception as e:
     logger.warning(f"Could not connect to Qdrant at {Config.QDRANT_HOST}:{Config.QDRANT_PORT}: {e}")
     qdrant_client = None

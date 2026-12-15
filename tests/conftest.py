@@ -52,6 +52,8 @@ def init_test_db(monkeypatch):
     monkeypatch.setattr(Config, "POSTGRES_PASSWORD", secrets.token_urlsafe(16))
     monkeypatch.setattr(Config, "MINIO_ACCESS_KEY", secrets.token_urlsafe(16))
     monkeypatch.setattr(Config, "MINIO_SECRET_KEY", secrets.token_urlsafe(24))
+    monkeypatch.setattr(Config, "QDRANT_API_KEY", secrets.token_urlsafe(24))
+    monkeypatch.setattr(Config, "REDIS_URL", f"redis://:{secrets.token_hex(16)}@localhost:6379")
 
     Base.metadata.create_all(bind=engine)
     from src.db.models import DEFAULT_WORKSPACE_ID, Workspace

@@ -1,5 +1,6 @@
 import os
 import re
+from urllib.parse import quote, urlsplit
 
 # Disable Hugging Face symlinks on Windows to prevent WinError 1314 privilege error
 import huggingface_hub.file_download
@@ -8,6 +9,14 @@ from dotenv import load_dotenv
 huggingface_hub.file_download.are_symlinks_supported = lambda *args, **kwargs: False
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 load_dotenv()
+
+def with_password(url: str, password: str) -> str:
+    """Adds a password to a redis:// URL that has no credentials of its own."""
+    scheme, separator, rest = url.partition("://")
+    if not password or not separator or "@" in rest:
+        return url
+    return f"{scheme}://:{quote(password, safe='')}@{rest}"
+
 
 class Config:
     APP_ENV = os.getenv("APP_ENV", "production").lower()
@@ -38,6 +47,9 @@ class Config:
 
     QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
     QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
+    # Whoever can query Qdrant directly reads every chunk, whatever its access groups say.
+    QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+    QDRANT_HTTPS = os.getenv("QDRANT_HTTPS", "false").lower() == "true"
 
     POSTGRES_USER = os.getenv("POSTGRES_USER", "askthecompany")
     POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
@@ -46,7 +58,8 @@ class Config:
     POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
     DATABASE_URL = f"postgresql+pg8000://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
 
-    REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+    REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
+    REDIS_URL = with_password(os.getenv("REDIS_URL", "redis://localhost:6379"), REDIS_PASSWORD)
     # Chunk sizes, in estimated tokens: what is searched, what neighbouring chunks share, what the model reads.
     CHUNK_TOKENS = max(100, int(os.getenv("CHUNK_TOKENS", "400")))
     CHUNK_OVERLAP_TOKENS = min(CHUNK_TOKENS // 2, int(os.getenv("CHUNK_OVERLAP_TOKENS", "60")))
@@ -151,6 +164,10 @@ class Config:
             errors.append("MINIO_ACCESS_KEY")
         if not cls.MINIO_SECRET_KEY or cls.MINIO_SECRET_KEY in cls._INSECURE_DEFAULTS:
             errors.append("MINIO_SECRET_KEY")
+        if not cls.QDRANT_API_KEY or cls.QDRANT_API_KEY in cls._INSECURE_DEFAULTS:
+            errors.append("QDRANT_API_KEY")
+        if not urlsplit(cls.REDIS_URL).password or cls.REDIS_PASSWORD in cls._INSECURE_DEFAULTS:
+            errors.append("REDIS_PASSWORD")
         admin_password = cls.BOOTSTRAP_ADMIN_PASSWORD
         if not cls.BOOTSTRAP_ADMIN_USER or not admin_password or admin_password in cls._INSECURE_DEFAULTS:
             errors.append("BOOTSTRAP_ADMIN_USER/BOOTSTRAP_ADMIN_PASSWORD")

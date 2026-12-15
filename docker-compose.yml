@@ -1,4 +1,5 @@
-version: '3.8'
+# Ports are published on this machine only (127.0.0.1). Docker opens published ports past the host's firewall, so
+# do not remove the address.
 
 # Shared settings for the Langfuse v4 web and worker containers (LLM tracing, optional).
 x-langfuse-env: &langfuse-env
@@ -12,7 +13,7 @@ x-langfuse-env: &langfuse-env
   CLICKHOUSE_PASSWORD: ${LANGFUSE_CLICKHOUSE_PASSWORD:?LANGFUSE_CLICKHOUSE_PASSWORD must be set in .env}
   CLICKHOUSE_CLUSTER_ENABLED: "false"
   # Redis database 2 keeps Langfuse's queues apart from Celery and the semantic cache (database 0).
-  REDIS_CONNECTION_STRING: redis://redis:6379/2
+  REDIS_CONNECTION_STRING: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@redis:6379/2
   LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
   LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
   LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
@@ -31,9 +32,11 @@ x-langfuse-env: &langfuse-env
 services:
   qdrant:
     image: qdrant/qdrant:v1.15.4
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set in .env}
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
@@ -50,7 +53,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       POSTGRES_DB: askthecompany
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -63,12 +66,16 @@ services:
   redis:
     # Redis 8 ships the search module that the semantic cache needs; redis:7 does not.
     image: redis:8.2.13-alpine
+    command: sh -c 'exec docker-entrypoint.sh redis-server --requirepass "$$REDISCLI_AUTH"'
+    environment:
+      # redis-cli in the health check reads the password from here too.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -83,8 +90,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -97,7 +104,7 @@ services:
   ollama:
     image: ollama/ollama:0.5.12
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     restart: always
@@ -117,7 +124,7 @@ services:
       KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       KC_DB_SCHEMA: keycloak
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       - postgres
     restart: unless-stopped
@@ -199,7 +206,7 @@ services:
     image: langfuse/langfuse:4.95.0
     depends_on: *langfuse-deps
     ports:
-      - "3002:3000"
+      - "127.0.0.1:3002:3000"
     environment:
       <<: *langfuse-env
       NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3002}
@@ -211,15 +218,17 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     restart: always
 
   grafana:
     image: grafana/grafana:11.3.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set in .env}
     depends_on:
       - prometheus
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     restart: always
 
   # ==========================================
@@ -229,7 +238,7 @@ services:
     build: .
     command: uvicorn src.main:app --host 0.0.0.0 --port 8000
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/app/data
     env_file:
@@ -315,7 +324,7 @@ services:
         NEXT_PUBLIC_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
         NEXT_PUBLIC_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       api:
         condition: service_healthy
@@ -331,7 +340,7 @@ services:
     build: .
     command: streamlit run src/app.py --server.port 8501 --server.address 0.0.0.0
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     env_file:
       - .env
     environment:
