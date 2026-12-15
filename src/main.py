@@ -388,6 +388,25 @@ def _decode_token_payload(token: str) -> dict[str, Any]:
     return decode_access_token(token)
 
 
+def _with_current_access(payload: dict[str, Any]) -> dict[str, Any]:
+    """The payload with the groups and workspace the account has now, not those it had at login.
+
+    Built-in accounts only: a removed group or a deleted account counts from the next request. SSO groups come from
+    the identity provider's token and change when it expires.
+    """
+    db = db_connection.SessionLocal()
+    try:
+        found = (
+            db.query(User.groups, Workspace.slug)
+            .join(Workspace, Workspace.id == User.workspace_id)
+            .filter(User.username == payload.get("sub"))
+            .first()
+        )
+    finally:
+        db.close()
+    return {**payload, "groups": list(found[0] or []), "ws": found[1]} if found else {}
+
+
 def get_current_user_payload(
     request: Request,
     token: str | None = Depends(oauth2_scheme_optional),
@@ -406,6 +425,8 @@ def get_current_user_payload(
         )
 
     payload = _decode_token_payload(auth_token)
+    if payload.get("sub") and Config.AUTH_MODE != "oidc":
+        payload = _with_current_access(payload)
     if not payload or not payload.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -506,7 +527,7 @@ def login(
         secure=Config.COOKIE_SECURE,
         samesite="lax",
         path="/",
-        max_age=60 * 60 * 24,
+        max_age=60 * Config.SESSION_MINUTES,
     )
     return {"access_token": access_token, "token_type": BEARER_SCHEME, "groups": user.groups}
 

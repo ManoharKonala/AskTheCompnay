@@ -157,3 +157,35 @@ def test_migration_names_the_existing_rows(tmp_path):
     migrate(command.downgrade, "0002_workspaces_and_admin_events")
     migrate(command.upgrade, "head")
     engine.dispose()
+
+
+# ---- F-049: access removed while logged in ----
+
+def test_a_removed_group_counts_from_the_next_request(client, db_session, answers):
+    add_user(db_session, "ben", ["HR", "Public"])
+    ben = login(client, "ben", "pw")
+    client.post("/query", json={"query": "q"}, headers=ben)
+    assert answers.search.call_args.args[1] == ["HR", "Public"]
+
+    res = client.put("/admin/users/ben/groups", json={"groups": ["Public"]}, headers=admin(client))
+    assert res.status_code == 200
+    client.post("/query", json={"query": "q"}, headers=ben)
+
+    assert answers.search.call_args.args[1] == ["Public"]
+    assert answers.semantic_cache_lookup.call_args.args[1] == ["Public"], "nor answers cached for HR"
+
+
+def test_a_former_admin_and_a_deleted_account_are_locked_out(client, db_session):
+    from src.db.models import User
+
+    add_user(db_session, "eve", ["admin"])
+    eve = login(client, "eve", "pw")
+    assert client.get("/admin/logs", headers=eve).status_code == 200
+
+    db_session.query(User).filter(User.username == "eve").update({"groups": ["Public"]})
+    db_session.commit()
+    assert client.get("/admin/logs", headers=eve).status_code == 403
+
+    db_session.query(User).filter(User.username == "eve").delete()
+    db_session.commit()
+    assert client.get("/auth/me", headers=eve).status_code == 401

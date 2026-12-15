@@ -105,6 +105,8 @@ class Config:
     # Authentication Mode: "local" (JWT) or "oidc" (Keycloak/Okta)
     AUTH_MODE = os.getenv("AUTH_MODE", "local").lower()
     JWT_SECRET = os.getenv("JWT_SECRET", "")
+    # How long a login lasts. Groups are looked up again on every request, so they never lag behind.
+    SESSION_MINUTES = max(5, int(os.getenv("SESSION_MINUTES", "480")))
     AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "atc_access_token")
     COOKIE_SECURE = os.getenv(
         "COOKIE_SECURE", "true" if APP_ENV != "dev" else "false"
