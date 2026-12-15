@@ -40,6 +40,16 @@ export interface SessionUser {
   groups: string[];
 }
 
+/** An error answer of the API, with its HTTP status. */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 const CSRF_HEADER = { "X-Requested-With": "XMLHttpRequest" };
 
 /** The message of a thrown value, or `fallback` when it has none. */
@@ -144,13 +154,14 @@ export async function triggerSeedIngest() {
   return res.json();
 }
 
-export async function uploadAndIngest(file: File, allowedGroups: string[]) {
+export async function uploadAndIngest(file: File, allowedGroups: string[], replace = false) {
   if (!allowedGroups || allowedGroups.length === 0) {
     throw new Error("At least one ACL group must be selected.");
   }
   const formData = new FormData();
   formData.append("file", file);
   formData.append("allowed_groups", allowedGroups.join(","));
+  formData.append("replace", String(replace));
 
   const res = await fetch(`${API_URL}/ingest/file`, {
     method: "POST",
@@ -161,7 +172,7 @@ export async function uploadAndIngest(file: File, allowedGroups: string[]) {
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: "Upload failed" }));
-    throw new Error(err.detail || "File upload failed");
+    throw new ApiError(err.detail || "File upload failed", res.status);
   }
 
   return res.json();

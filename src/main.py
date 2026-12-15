@@ -34,7 +34,7 @@ from src.db import connection as db_connection
 from src.db.connection import get_db, init_dbs
 from src.db.models import DEFAULT_WORKSPACE_ID, AdminEvent, AuditLog, FailedIngestion, User, Workspace
 from src.ingestion.parsers import redact_pii, validate_allowed_groups
-from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS
+from src.ingestion.pipeline import SEED_FILE_ACLS, SEED_SOURCE_DEFAULT_ACLS, groups_of_active_document
 from src.observability import flush_tracing
 from src.retrieval.llm import NOT_FOUND_ANSWER, LLMService, LLMServiceError
 from src.retrieval.search import SearchService
@@ -749,6 +749,7 @@ async def upload_and_ingest(
     request: Request,
     file: UploadFile = File(...),
     allowed_groups: str | None = Form(None),
+    replace: bool = Form(False, description="Replace a file of the same name that other groups can read"),
     user_payload: dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db),
 ):
@@ -781,6 +782,21 @@ async def upload_and_ingest(
                 detail=f"Unsupported file extension {ext}. Supported: .pdf, .md, .json, .csv, .xlsx",
             )
 
+        existing_groups = groups_of_active_document(db, workspace.id, safe_filename, source_type)
+        if existing_groups and existing_groups != set(validated_groups):
+            if not replace:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A file named {safe_filename} already exists for other groups. Rename your file, "
+                           "or confirm that it replaces the existing one.",
+                )
+            caller_groups = {"Public", *user_payload["groups"]}
+            if "admin" not in caller_groups and not existing_groups & caller_groups:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"You cannot read the existing {safe_filename}, so only an admin can replace it.",
+                )
+
         # Stream upload to temp file while enforcing MAX_UPLOAD_BYTES
         total_bytes = 0
         with tempfile.NamedTemporaryFile(delete=False) as temp_file:
@@ -809,12 +825,14 @@ async def upload_and_ingest(
 
         # Dispatch Celery task with MinIO object URI and explicit ACLs
         task = ingest_file_task.delay(
-            f"minio://documents/{object_name}", source_type, validated_groups, workspace_id=workspace.id
+            f"minio://documents/{object_name}", source_type, validated_groups, workspace_id=workspace.id,
+            replace=replace,
         )
         _record_admin_event(
             db, workspace.id, user_payload, "document.upload", target=safe_filename,
             details={
                 "allowed_groups": validated_groups,
+                "replaced_groups": sorted(existing_groups) if existing_groups else None,
                 "size_bytes": total_bytes,
                 "source_type": source_type,
                 "object": object_name,
@@ -1017,6 +1035,7 @@ def get_dlq_records(
 @app.post("/admin/dlq/{dlq_id}/retry", status_code=status.HTTP_200_OK, tags=["Administration"])
 def retry_dlq_record(
     dlq_id: int,
+    replace: bool = Query(False, description="Replace a file of the same name that other groups can read"),
     user_payload: dict[str, Any] = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
@@ -1039,13 +1058,13 @@ def retry_dlq_record(
 
     # Re-dispatch Celery task
     task = ingest_file_task.delay(
-        record.filepath, record.source_type, validated_groups, workspace_id=workspace.id
+        record.filepath, record.source_type, validated_groups, workspace_id=workspace.id, replace=replace
     )
     record.status = "RETRIED"
     db.commit()
     _record_admin_event(
         db, workspace.id, user_payload, "dlq.retry", target=record.filepath,
-        details={"dlq_id": dlq_id, "task_id": str(task.id)},
+        details={"dlq_id": dlq_id, "replace": replace, "task_id": str(task.id)},
     )
 
     return {

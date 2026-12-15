@@ -189,3 +189,73 @@ def test_a_former_admin_and_a_deleted_account_are_locked_out(client, db_session)
     db_session.query(User).filter(User.username == "eve").delete()
     db_session.commit()
     assert client.get("/auth/me", headers=eve).status_code == 401
+
+
+# ---- F-050: files with the same name ----
+
+def add_document(db, name="policy.md", groups=("HR",), source_type="confluence"):
+    from src.db.models import Document, DocumentChunk
+
+    doc = Document(filename=name, source_type=source_type, filepath="x", version=1, is_active=1)
+    doc.chunks = [DocumentChunk(chunk_index=0, text_content="t", allowed_groups=list(groups))]
+    db.add(doc)
+    db.commit()
+
+
+def upload(client, headers, groups, **data):
+    return client.post("/ingest/file", headers=headers, files={"file": ("policy.md", b"# P", "text/markdown")},
+                       data={"allowed_groups": groups, **data})
+
+
+def test_a_file_of_other_groups_is_only_replaced_on_request(client, db_session, mock_celery):
+    from src.db.models import AdminEvent
+
+    add_document(db_session)
+    headers = admin(client)
+
+    refused = upload(client, headers, "Finance")
+    assert refused.status_code == 409 and "policy.md already exists" in refused.json()["detail"]
+    assert "HR" not in refused.json()["detail"]
+    assert not mock_celery.called
+
+    assert upload(client, headers, "Finance", replace="true").status_code == 200
+    assert mock_celery.call_args.kwargs["replace"] is True
+    event = db_session.query(AdminEvent).filter(AdminEvent.action == "document.upload").one()
+    assert (event.details["replaced_groups"], event.details["allowed_groups"]) == (["HR"], ["Finance"])
+
+
+def test_a_new_version_for_the_same_groups_needs_no_confirmation(client, db_session, mock_celery):
+    add_document(db_session, groups=("HR", "Finance"))
+
+    assert upload(client, admin(client), "Finance,HR").status_code == 200
+
+
+def test_nobody_replaces_a_file_they_cannot_read(client, db_session, mock_celery):
+    add_document(db_session)
+    add_user(db_session, "fin", ["Finance", "ingestor"])
+    add_user(db_session, "hr", ["HR", "ingestor"])
+
+    assert upload(client, login(client, "fin", "pw"), "Finance", replace="true").status_code == 403
+    assert not mock_celery.called
+    assert upload(client, login(client, "hr", "pw"), "HR,Finance", replace="true").status_code == 200
+
+
+def test_the_worker_refuses_too_and_does_not_try_again(db_session, tmp_path, monkeypatch):
+    """Two uploads of the same name can pass the API's check before either of them is stored."""
+    import src.celery_app as tasks
+    from src.db.models import Document, FailedIngestion
+    from src.ingestion.pipeline import IngestionPipeline
+
+    add_document(db_session)
+    path = tmp_path / "policy.md"
+    path.write_text("# P\ntext", encoding="utf-8")
+    pipeline = IngestionPipeline.__new__(IngestionPipeline)
+    pipeline.parsers = {}
+    monkeypatch.setattr(tasks, "_pipeline", pipeline)
+
+    result = tasks.ingest_file_task.apply(args=[str(path), "confluence", ["Finance"]])
+
+    assert result.status == "FAILURE" and "not replaced" in str(result.result)
+    failed = db_session.query(FailedIngestion).one()
+    assert (failed.retry_count, failed.allowed_groups) == (0, ["Finance"])
+    assert db_session.query(Document).filter(Document.is_active == 1).count() == 1

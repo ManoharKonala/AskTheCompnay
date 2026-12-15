@@ -23,6 +23,10 @@ from src.ingestion.names import NameRecognizer
 logger = logging.getLogger(__name__)
 
 
+class DocumentConflictError(ValueError):
+    """The file would replace one of the same name that other groups can read."""
+
+
 def validate_allowed_groups(groups: list[str] | None) -> list[str]:
     """Validate explicit ACL groups against Config.KNOWN_ACL_GROUPS. Never defaults to Public."""
     if not groups:

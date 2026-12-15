@@ -9,6 +9,7 @@ import {
   fetchDLQRecords,
   retryDLQTask,
   errorMessage,
+  ApiError,
   AuditLogItem,
   DLQRecord,
 } from "@/lib/api";
@@ -22,9 +23,12 @@ export default function AdminPage() {
   // File upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
+  // The file exists for other groups: uploading it must be confirmed.
+  const [needsReplace, setNeedsReplace] = useState(false);
   const knownGroups = ["Public", "HR", "Management", "Engineering", "Finance", "admin"];
 
   const toggleGroup = (group: string) => {
+    setNeedsReplace(false);
     setSelectedGroups((prev) =>
       prev.includes(group) ? prev.filter((g) => g !== group) : [...prev, group]
     );
@@ -113,7 +117,7 @@ export default function AdminPage() {
     }
   };
 
-  const handleFileUpload = async (e: React.FormEvent) => {
+  const handleFileUpload = async (e: React.SyntheticEvent, replace = false) => {
     e.preventDefault();
     if (!authenticated) {
       setMessage({ type: "error", text: "Please log in with admin privileges first." });
@@ -130,12 +134,14 @@ export default function AdminPage() {
 
     setLoading(true);
     setMessage(null);
+    setNeedsReplace(false);
     try {
-      const res = await uploadAndIngest(selectedFile, selectedGroups);
+      const res = await uploadAndIngest(selectedFile, selectedGroups, replace);
       setMessage({ type: "success", text: `Uploaded ${selectedFile.name} (${selectedGroups.join(", ")}). Celery task: ${res.task}` });
       setSelectedFile(null);
       setSelectedGroups([]);
     } catch (err) {
+      setNeedsReplace(err instanceof ApiError && err.status === 409);
       setMessage({ type: "error", text: errorMessage(err, "Upload failed.") });
     } finally {
       setLoading(false);
@@ -239,7 +245,10 @@ export default function AdminPage() {
               <input
                 type="file"
                 accept=".pdf,.md,.json,.csv,.xlsx"
-                onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                onChange={(e) => {
+                  setSelectedFile(e.target.files?.[0] || null);
+                  setNeedsReplace(false);
+                }}
                 className="w-full text-xs text-slate-400 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
               />
               <div>
@@ -277,6 +286,16 @@ export default function AdminPage() {
               >
                 Upload & Ingest to Vector DB
               </button>
+              {needsReplace && (
+                <button
+                  type="button"
+                  onClick={(e) => handleFileUpload(e, true)}
+                  disabled={loading}
+                  className="w-full py-2.5 px-4 rounded-xl border border-rose-500/50 text-rose-300 hover:bg-rose-500/10 font-semibold text-sm transition disabled:opacity-50"
+                >
+                  Replace the existing file. Only {selectedGroups.join(", ")} can read it afterwards.
+                </button>
+              )}
             </form>
           </div>
         </div>

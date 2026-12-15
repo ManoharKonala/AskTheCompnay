@@ -6,7 +6,7 @@ from celery.schedules import crontab
 from celery.signals import worker_init
 
 from config import Config
-from src.ingestion.parsers import validate_allowed_groups
+from src.ingestion.parsers import DocumentConflictError, validate_allowed_groups
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ def init_worker_pipeline(**kwargs):
     max_retries=3,
     default_retry_delay=5,
     autoretry_for=(Exception,),
+    dont_autoretry_for=(DocumentConflictError,),  # trying again cannot help
     retry_backoff=True,
     retry_backoff_max=60,
     retry_jitter=True,
@@ -62,6 +63,7 @@ def ingest_file_task(
     source_type: str,
     allowed_groups: list[str] | None = None,
     workspace_id: int | None = None,
+    replace: bool = False,
 ):
     global _pipeline
     from src.db.models import DEFAULT_WORKSPACE_ID
@@ -80,13 +82,15 @@ def ingest_file_task(
 
     db = SessionLocal()
     try:
-        _pipeline.ingest_file(db, filepath, source_type, allowed_groups=validated_groups, workspace_id=workspace)
+        _pipeline.ingest_file(
+            db, filepath, source_type, allowed_groups=validated_groups, workspace_id=workspace, replace=replace
+        )
         return {"status": "success", "filepath": filepath, "retries": self.request.retries}
     except Exception as exc:
         logger.error(f"Error during ingestion of {filepath} (retry {self.request.retries}/{self.max_retries}): {exc}")
         db.rollback()
-        if self.request.retries >= self.max_retries:
-            # Final retry failed: write to Dead Letter Queue (FailedIngestion table)
+        if isinstance(exc, DocumentConflictError) or self.request.retries >= self.max_retries:
+            # Nothing left to try: write to Dead Letter Queue (FailedIngestion table)
             try:
                 failed_record = FailedIngestion(
                     filepath=filepath,

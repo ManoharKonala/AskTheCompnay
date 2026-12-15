@@ -282,6 +282,7 @@ def main():
                 ["Public", "HR", "Management", "Engineering", "Finance", "admin"],
                 default=[],
             )
+            replace_file = st.checkbox("Replace a file of the same name, even if other groups can read it")
             if uploaded_file is not None:
                 if st.button("📤 Upload & Ingest"):
                     if not selected_acl_groups:
@@ -295,7 +296,10 @@ def main():
                                     f"{API_URL}/ingest/file",
                                     headers=headers,
                                     files=files,
-                                    data={"allowed_groups": ",".join(selected_acl_groups)},
+                                    data={
+                                        "allowed_groups": ",".join(selected_acl_groups),
+                                        "replace": str(replace_file).lower(),
+                                    },
                                     timeout=SLOW_API_TIMEOUT,
                                 )
                                 if res.status_code == 200:

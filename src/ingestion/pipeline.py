@@ -14,6 +14,7 @@ from src.db.connection import COLLECTION_NAME, SessionLocal, init_dbs, qdrant_cl
 from src.db.models import DEFAULT_WORKSPACE_ID, Document, DocumentChunk
 from src.ingestion.parsers import (
     ConfluenceParser,
+    DocumentConflictError,
     ExcelCSVParser,
     PDFParser,
     SlackParser,
@@ -47,6 +48,22 @@ def document_name(object_name: str) -> str:
     """The uploaded file's own name. Stored objects have a random prefix, which would make every upload a new
     document and leave the previous version active."""
     return _UPLOAD_PREFIX.sub("", object_name, count=1)
+
+
+def groups_of_active_document(db: Session, workspace_id: int, filename: str, source_type: str) -> set[str] | None:
+    """Who can read the current version of a file, or None when there is none."""
+    found = (
+        db.query(DocumentChunk.allowed_groups)
+        .join(Document, Document.id == DocumentChunk.document_id)
+        .filter(
+            Document.workspace_id == workspace_id,
+            Document.filename == filename,
+            Document.source_type == source_type,
+            Document.is_active == 1,
+        )
+        .first()
+    )
+    return set(found[0]) if found else None
 
 
 # Used to clear cached answers when a document changes.
@@ -105,7 +122,9 @@ class IngestionPipeline:
         source_type: str,
         allowed_groups: list[str] | None = None,
         workspace_id: int = DEFAULT_WORKSPACE_ID,
+        replace: bool = False,
     ):
+        """Stores a file. A new version replaces the old one; `replace` is needed when other groups could read that."""
         validated_groups = validate_allowed_groups(allowed_groups)
         is_temp = False
         actual_filepath = filepath
@@ -133,6 +152,11 @@ class IngestionPipeline:
                 is_temp = True
                 actual_filepath = temp_path
                 minio_client.fget_object(bucket_name, object_name, temp_path)
+
+            # /ingest/file checks this too, but another upload may have been stored since.
+            existing_groups = groups_of_active_document(db, workspace_id, filename, source_type)
+            if existing_groups and existing_groups != set(validated_groups) and not replace:
+                raise DocumentConflictError(f"{filename} already exists for other groups and was not replaced")
 
             logger.info(f"Parsing {filename} ({source_type})...")
 
