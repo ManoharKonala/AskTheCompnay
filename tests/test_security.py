@@ -281,3 +281,11 @@ def test_production_refuses_placeholders_and_insecure_cookies(production, monkey
     monkeypatch.setattr(Config, name, value)
     with pytest.raises(RuntimeError, match=error):
         Config.validate_runtime_secrets()
+
+
+# ---- F-052: images ----
+
+def test_secrets_are_kept_out_of_the_images():
+    ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+    assert {".env", ".env.*", "certs/"} <= set(ignored)
