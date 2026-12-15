@@ -394,3 +394,32 @@ Documents stored before this change were filtered by the old model: ingest them 
 Still UNVERIFIED: Keycloak sign-in, the Langfuse v4 stack, the `celery-beat` retention job and the full
 Docker Compose stack (commands in section 7), and the Docker image build with the new lock:
 `docker compose build api`.
+
+## 9. Security gaps closed (F-047 to F-052)
+
+Found by reading the code against what a company would expect from a private deployment; nothing was attacked.
+
+| Finding | What changed |
+|---|---|
+| F-047 | Qdrant API key and Redis password, required by compose and the API; Grafana password; ports on `127.0.0.1` only |
+| F-048 | `audit_logs.username` (migration 0003): SSO users' questions name the person; admin views show it |
+| F-049 | Built-in accounts: groups and workspace from the database on every request; `SESSION_MINUTES` (8 h) |
+| F-050 | Same file name, other groups: 409 unless confirmed by an admin or someone who can read the old file |
+| F-051 | Caddy with HTTPS (`--profile https`); production refuses `COOKIE_SECURE=false` and placeholders |
+| F-052 | `.dockerignore`: `.env` and certificates never go into an image |
+
+Existing installations need three new values in `.env` (see README, "Upgrading"). Migration 0003 only adds a
+nullable column.
+
+Verified locally: `pytest tests` (221 passed, 1 skipped, including `tests/test_security.py`); ruff, mypy, bandit;
+frontend lint, tests, type check and build; `docker compose config` with `.env.example` filled in, and failing with
+a clear message when any of the three new values is missing. Migration 0003 up, down and up on SQLite.
+
+UNVERIFIED (need Docker):
+- The stack with passwords: `docker compose up -d`, then `docker compose ps` shows `redis` and `qdrant` healthy, and
+  `curl -s localhost:6333/collections` answers 401 without the `api-key` header. The API's `/health/ready` is ready.
+- HTTPS: `docker compose --profile https up -d --build` with `APP_DOMAIN=localhost`, then
+  `curl -k https://localhost/api/health/live` and a login at `https://localhost`; `https://localhost/api/metrics`
+  answers 404.
+- Migration 0003 on PostgreSQL with data (the quality workflow's migration job runs `alembic upgrade head`).
+- SSO: removing a group at the identity provider takes effect when its access token expires.
