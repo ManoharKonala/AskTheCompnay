@@ -1,8 +1,9 @@
-"""A made-up company: about 350 documents and 205 labelled questions for tests/large_report.py.
+"""A made-up company: about 370 documents and 250 labelled questions for tests/large_report.py.
 
 Everything is generated from a fixed seed, so every run and every chunking design gets the same files. The
 documents copy what makes real ones hard: policies that differ in one number, a country named only in the scope
-section, facts deep in long procedures, notes without headings, replaced versions and hidden instructions.
+section, facts deep in long procedures, notes without headings, headings written without #, replaced versions and
+hidden instructions.
 
 A third of the questions is held out: whole families of questions (such as everything about sick leave), so that
 a change made for an open question cannot help a held-out one that asks the same thing about another country.
@@ -78,6 +79,7 @@ class Company:
         self.attacks()
         self.unanswerable()
         self.long_policies()
+        self.unmarked_headings()  # last, so that the documents above stay the same
         self._hold_out()
 
     # ---- helpers ----
@@ -1077,6 +1079,84 @@ class Company:
                 if country in asked:
                     evidence = [(name, fact), (name, scope)]
                     self.ask("long_scope_only", kind, question.format(c=country), evidence, [str(n)])
+
+    # ---- agreements whose headings are not marked with # ----
+
+    def unmarked_headings(self) -> None:
+        """Agreements as they come out of Word: numbered clauses, bold lines, underlined lines or capitals.
+
+        Three clauses end with the same sentence and a different number, so only the heading says which is which. The
+        agreements differ only in service and site, which only the title names, and every fact closes a long clause.
+        At about 4,000 tokens they are longer than the section that the model reads.
+        """
+        parties = ["the supplier", "the customer", "the site manager", "the account manager", "both parties"]
+        things = ["the service report", "the price list", "the staff list", "the insurance policy", "the work plan"]
+        patterns = [
+            "{d} keeps {t} up to date and sends a copy within {n} working days.",
+            "Changes to {t} are agreed in writing by {d}.",
+            "{d} may ask for a meeting about {t} at any time.",
+            "When {t} is late, {d} sends a reminder and a new date.",
+            "{d} reviews {t} every {n} weeks and records the result.",
+            "Costs caused by errors in {t} are carried by {d}.",
+            "{d} names one person who answers questions about {t}.",
+        ]
+        clauses = [
+            ("notice", "Notice period", "What is the notice period of the {s} agreement for {c}?"),
+            ("payment", "Payment terms", "Within how many days must invoices of the {s} agreement for {c} be paid?"),
+            ("warranty", "Warranty claims", "How long is there to claim warranty under the {s} agreement for {c}?"),
+        ]
+        others = ["Staff", "Quality checks", "Confidentiality", "Liability"]
+        styles = ["numbered_clauses", "bold_headings", "underlined_headings", "capital_headings"]
+        services = ["cleaning", "catering", "security", "waste disposal"]
+
+        def heading(style: str, text: str, number: int, title: bool = False) -> str:
+            if style == "numbered_clauses":
+                return text.upper() if title else f"{number}. {text}"
+            if style == "bold_headings":
+                return f"**{text}**"
+            if style == "underlined_headings":
+                return f"{text}\n{('=' if title else '-') * len(text)}"
+            return text.upper()
+
+        def body(style: str, number: int, last: str) -> str:
+            sentences = [
+                self.rng.choice(patterns).format(
+                    d=self.rng.choice(parties), t=self.rng.choice(things), n=self.rng.randint(2, 9)
+                )
+                for _ in range(24)
+            ] + [last]
+            sentences = [text[0].upper() + text[1:] for text in sentences]
+            paragraphs = [" ".join(sentences[i:i + 5]) for i in range(0, len(sentences), 5)]
+            if style == "numbered_clauses":
+                paragraphs = [f"{number}.{i} {text}" for i, text in enumerate(paragraphs, 1)]
+            return "\n\n".join(paragraphs)
+
+        days = self.values(11, 400, 3 * len(styles) * len(SITES))
+        number = 300
+        for s, style in enumerate(styles):
+            for c, site in enumerate(SITES):
+                number += 1
+                service = services[(s + c) % len(services)]
+                name = f"AGR-{number}.md"
+                title = f"{service.capitalize()} services agreement for {site}"
+                parts = [heading(style, title, 0, title=True)]
+                scope = body(style, 1, f"The services are delivered at {site}.")
+                parts.append(heading(style, "Scope", 1) + "\n\n" + scope)
+                facts = {}
+                for k, clause in enumerate([others[0], others[1], *clauses, others[2], others[3]], 2):
+                    if isinstance(clause, tuple):
+                        kind, clause, _ = clause
+                        n = days.pop()
+                        facts[kind] = (f"The applicable period is {n} days.", n)
+                        last = facts[kind][0]
+                    else:
+                        last = self.rng.choice(patterns).format(d="the supplier", t="the work plan", n=3)
+                    parts.append(heading(style, clause, k) + "\n\n" + body(style, k, last))
+                self.add(name, "\n\n".join(parts) + "\n", groups=STAFF)
+                for kind, clause, question in (clauses[c % 3], clauses[(c + 1) % 3]):
+                    fact, n = facts[kind]
+                    evidence = [(name, fact), (name, clause), (name, title)]
+                    self.ask(style, kind, question.format(s=service, c=site), evidence, [str(n)])
 
     # ---- nothing answers these ----
 
