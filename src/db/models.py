@@ -79,6 +79,8 @@ class AuditLog(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     user_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    # The name from the login. SSO users have no row in `users`, and this also outlives a deleted account.
+    username: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     workspace_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("workspaces.id"), nullable=False, index=True, default=DEFAULT_WORKSPACE_ID
     )

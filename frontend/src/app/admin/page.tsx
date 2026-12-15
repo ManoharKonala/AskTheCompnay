@@ -372,7 +372,7 @@ export default function AdminPage() {
                 <span>📜</span> Query Audit & Compliance Log
               </h2>
               <p className="text-xs text-slate-400">
-                Immutable query history with user correlation, generated answer, and retrieved chunks.
+                Who asked what, the answer, and the retrieved chunks. Entries are deleted after the retention period.
                 {auditTotal > 0 && ` Showing ${auditLogs.length} of ${auditTotal}.`}
               </p>
             </div>
@@ -394,7 +394,7 @@ export default function AdminPage() {
                 <thead>
                   <tr className="border-b border-slate-800 text-slate-400 font-semibold uppercase tracking-wider">
                     <th className="py-2.5 px-3">Time</th>
-                    <th className="py-2.5 px-3">User ID</th>
+                    <th className="py-2.5 px-3">User</th>
                     <th className="py-2.5 px-3">Query</th>
                     <th className="py-2.5 px-3">Response Snippet</th>
                   </tr>
@@ -405,7 +405,7 @@ export default function AdminPage() {
                       <td className="py-3 px-3 text-slate-400 whitespace-nowrap">
                         {log.timestamp ? new Date(log.timestamp).toLocaleTimeString() : "-"}
                       </td>
-                      <td className="py-3 px-3 text-blue-300">{log.user_id ?? "Anon"}</td>
+                      <td className="py-3 px-3 text-blue-300">{log.username ?? "not recorded"}</td>
                       <td className="py-3 px-3 text-white max-w-xs truncate">{log.query}</td>
                       <td className="py-3 px-3 text-slate-300 max-w-md truncate">{log.response}</td>
                     </tr>

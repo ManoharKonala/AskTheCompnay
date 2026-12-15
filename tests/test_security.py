@@ -1,6 +1,7 @@
 """F-047 to F-052: open databases, unnamed audit rows, late access removal, files replaced by name, plain HTTP."""
 import re
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -86,3 +87,73 @@ def test_every_secret_that_compose_requires_is_in_the_example():
     example = {line.partition("=")[0] for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()}
 
     assert required <= example
+
+
+# ---- F-048: who asked ----
+
+@pytest.fixture
+def answers():
+    from src.main import app, get_llm_service, get_search_service
+
+    async def answer(*_):
+        return "Yes [Source: p.md]", ["p.md"]
+
+    search, llm = MagicMock(), MagicMock(agenerate_answer=answer)
+    search.semantic_cache_lookup.return_value = None
+    search.search.return_value = [{"id": 1, "filename": "p.md", "source_type": "confluence", "text": "t",
+                                   "allowed_groups": ["Public"], "rerank_score": 2.0}]
+    app.dependency_overrides |= {get_search_service: lambda: search, get_llm_service: lambda: llm}
+    yield search
+    app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("cached", [None, "From the cache"])
+def test_questions_of_sso_users_are_logged_with_their_name(client, db_session, answers, monkeypatch, cached):
+    from src.db.models import AuditLog
+
+    add_user(db_session, "maria", ["HR"])  # a built-in account that happens to have the same name
+    answers.semantic_cache_lookup.return_value = cached
+    monkeypatch.setattr(Config, "AUTH_MODE", "oidc")
+    monkeypatch.setattr("src.main.verify_oidc_token", lambda token: {"sub": "maria", "groups": ["Public"]})
+
+    assert client.post("/query", json={"query": "q"}, headers={"Authorization": "Bearer x"}).status_code == 200
+
+    log = db_session.query(AuditLog).one()
+    assert (log.username, log.user_id) == ("maria", None)
+
+
+def test_admins_see_who_asked(client, answers):
+    headers = admin(client)
+    client.post("/query", json={"query": "q"}, headers=headers)
+
+    log = client.get("/admin/logs", headers=headers).json()["logs"][0]
+    assert log["username"] == "bootstrap_admin" and log["user_id"] is not None
+
+
+def test_migration_names_the_existing_rows(tmp_path):
+    from alembic import command
+    from alembic.config import Config as AlembicConfig
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'm.db'}")
+    settings = AlembicConfig(str(ROOT / "alembic.ini"))
+    settings.set_main_option("script_location", str(ROOT / "alembic"))
+
+    def migrate(step, target):
+        with engine.begin() as connection:
+            settings.attributes["connection"] = connection
+            step(settings, target)
+
+    migrate(command.upgrade, "0002_workspaces_and_admin_events")
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO users (id, username, hashed_password, groups, workspace_id) "
+                                "VALUES (7, 'ana', 'x', '[]', 1)"))
+        connection.execute(text("INSERT INTO audit_logs (user_id, workspace_id, query, response) "
+                                "VALUES (7, 1, 'local', 'r'), (NULL, 1, 'sso', 'r')"))
+    migrate(command.upgrade, "head")
+    with engine.begin() as connection:
+        rows = dict(connection.execute(text("SELECT query, username FROM audit_logs")).fetchall())
+    assert rows == {"local": "ana", "sso": None}
+    migrate(command.downgrade, "0002_workspaces_and_admin_events")
+    migrate(command.upgrade, "head")
+    engine.dispose()

@@ -350,7 +350,7 @@ def main():
                         for log in logs:
                             log_data.append({
                                 "Timestamp": log["timestamp"],
-                                "User ID": log["user_id"],
+                                "User": log["username"],
                                 "Query": log["query"],
                                 "Response": (
                                     log["response"][:100] + "..." if len(log["response"]) > 100 else log["response"]

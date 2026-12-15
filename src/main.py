@@ -336,6 +336,31 @@ def _redact_for_audit(text: str) -> str:
         return "<REDACTION_FAILED>"
 
 
+def _record_query(
+    user_payload: dict[str, Any], workspace_id: int, question: str, answer: str, retrieved: Any
+) -> None:
+    """One audit row per question, with who asked it. Opens its own session: it runs in a worker thread."""
+    username = str(user_payload["sub"])
+    question, answer = _redact_for_audit(question), _redact_for_audit(answer)
+    db = db_connection.SessionLocal()
+    try:
+        # An SSO user may share a name with a built-in account, so only built-in logins are linked to one.
+        local = None if Config.AUTH_MODE == "oidc" else db.query(User.id).filter(User.username == username).first()
+        db.add(
+            AuditLog(
+                user_id=local[0] if local else None,
+                username=username,
+                workspace_id=workspace_id,
+                query=question,
+                response=answer,
+                retrieved_chunks=retrieved,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
 def _sanitize_filename(raw_name: str | None) -> str:
     base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
     sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
@@ -805,7 +830,6 @@ async def query_rag(
     search: SearchService = Depends(get_search_service),
     llm: LLMService = Depends(get_llm_service)
 ):
-    username = user_payload.get("sub", "unknown_user")
     user_groups = user_payload.get("groups", ["Public"])
     query_text = query_req.query
     workspace_id = await run_in_threadpool(_workspace_id_for, user_payload)
@@ -815,24 +839,9 @@ async def query_rag(
         search.semantic_cache_lookup, query_text, user_groups, workspace_id=workspace_id
     )
     if cached_answer:
-        def _record_cache_audit():
-            thread_db = db_connection.SessionLocal()
-            try:
-                user_obj = thread_db.query(User).filter(User.username == username).first()
-                user_id = user_obj.id if user_obj else None
-                audit_log = AuditLog(
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    query=_redact_for_audit(query_text),
-                    response=_redact_for_audit(cached_answer),
-                    retrieved_chunks={"source": "semantic_cache"}
-                )
-                thread_db.add(audit_log)
-                thread_db.commit()
-            finally:
-                thread_db.close()
-
-        await run_in_threadpool(_record_cache_audit)
+        await run_in_threadpool(
+            _record_query, user_payload, workspace_id, query_text, cached_answer, {"source": "semantic_cache"}
+        )
 
         return QueryResponse(
             answer=cached_answer,
@@ -862,36 +871,18 @@ async def query_rag(
             search.semantic_cache_set, query_text, answer, effective_groups, workspace_id=workspace_id
         )
 
-    # 5. Persist Audit Log in Postgres (dedicated thread-local Session per worker)
-    def _record_query_audit():
-        thread_db = db_connection.SessionLocal()
-        try:
-            user_obj = thread_db.query(User).filter(User.username == username).first()
-            user_id = user_obj.id if user_obj else None
-
-            retrieved_metadata = [
-                {
-                    "chunk_id": chunk.get("id"),
-                    "filename": chunk.get("filename"),
-                    "source_type": chunk.get("source_type"),
-                    "allowed_groups": chunk.get("allowed_groups"),
-                    "rerank_score": chunk.get("rerank_score")
-                } for chunk in retrieved_chunks
-            ]
-
-            audit_log = AuditLog(
-                user_id=user_id,
-                workspace_id=workspace_id,
-                query=_redact_for_audit(query_text),
-                response=_redact_for_audit(answer),
-                retrieved_chunks=retrieved_metadata
-            )
-            thread_db.add(audit_log)
-            thread_db.commit()
-        finally:
-            thread_db.close()
-
-    await run_in_threadpool(_record_query_audit)
+    # 5. Persist Audit Log
+    retrieved_metadata = [
+        {
+            "chunk_id": chunk.get("id"),
+            "filename": chunk.get("filename"),
+            "source_type": chunk.get("source_type"),
+            "allowed_groups": chunk.get("allowed_groups"),
+            "rerank_score": chunk.get("rerank_score"),
+        }
+        for chunk in retrieved_chunks
+    ]
+    await run_in_threadpool(_record_query, user_payload, workspace_id, query_text, answer, retrieved_metadata)
 
     return QueryResponse(
         answer=answer,
@@ -924,6 +915,7 @@ def get_audit_logs(
             {
                 "id": log.id,
                 "user_id": log.user_id,
+                "username": log.username,
                 "query": log.query,
                 "response": log.response,
                 "timestamp": log.timestamp.isoformat() if log.timestamp else "",

@@ -18,7 +18,7 @@ export interface QueryResponse {
 
 export interface AuditLogItem {
   id: number;
-  user_id: number | null;
+  username: string | null;
   query: string;
   response: string;
   timestamp: string;
