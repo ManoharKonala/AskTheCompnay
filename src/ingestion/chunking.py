@@ -18,6 +18,12 @@ _BREAKS = [re.compile(p) for p in (r"\n[ \t]*\n\s*", r"\n", r"(?<=[.!?。।])\s
 _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _MAX_HEADING_CHARS = 120
+# Headings written without #, as in text from Word: an underlined line, a numbered clause title, a bold line, capitals.
+_UNDERLINE = re.compile(r" {0,3}(={3,}|-{3,})[ \t]*$")
+_NUMBERED = re.compile(r"(?:(clause|section|article|part)[ \t]+)?(\d{1,3}(?:\.\d{1,3})*)\.?[ \t]+(\S.*)", re.I)
+_BOLD = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
+_CODE_WORD = re.compile(r"[A-Z]+-\d")
+_MAX_HEADING_WORDS = 10
 
 
 class Section(NamedTuple):
@@ -135,8 +141,52 @@ def build_chunks(sections: Iterable[Section], groups: list[str], overlap: int | 
     return chunks
 
 
+def _short_title(text: str) -> bool:
+    """Few words, some letters, and no punctuation that would end a sentence or introduce a list."""
+    return (
+        len(text.split()) <= _MAX_HEADING_WORDS
+        and any(ch.isalpha() for ch in text)
+        and not text.rstrip().endswith((".", ",", ";", ":", "!", "?"))
+    )
+
+
+def _implicit_heading(lines: list[str], index: int) -> tuple[str, int, str] | None:
+    """(style, depth, name) when a line is a heading written without #.
+
+    Only a short line at the start of a paragraph counts. Numbered steps ("1. Open the valve"), labels such as
+    "**Note:**", table rows and codes such as "SOP-1001" are not headings.
+    """
+    line = lines[index].strip()
+    if not line or (index and lines[index - 1].strip()) or "|" in line or len(line) > _MAX_HEADING_CHARS:
+        return None
+    below = lines[index + 1] if index + 1 < len(lines) else ""
+    underline = _UNDERLINE.match(below.rstrip())
+    is_item = line.startswith(("-", "*", "+", ">")) or _NUMBERED.fullmatch(line)
+    if underline and not is_item and not _FENCE.match(line):
+        return "#", 1 if underline[1][0] == "=" else 2, line
+    bold = _BOLD.fullmatch(line)
+    if bold:
+        return ("bold", 1, bold[2].strip()) if _short_title(bold[2]) else None
+    numbered = _NUMBERED.fullmatch(line)
+    if numbered:
+        number, name = numbered[2], numbered[3]
+        following = next((text.strip() for text in lines[index + 1:] if text.strip()), "")
+        named = bool(numbered[1]) or name.isupper() or all(w[0].isupper() for w in name.split() if len(w) > 3)
+        if _short_title(name) and (named or following.startswith(f"{number}.1")):
+            return "numbered", number.count(".") + 1, line
+        return None
+    letters = [ch for ch in line if ch.isalpha()]
+    if len(letters) >= 4 and line.isupper() and _short_title(line) and not _CODE_WORD.search(line):
+        return "capitals", 1, line
+    return None
+
+
 def markdown_sections(text: str, title: str, redact: Callable[[str], str] = str) -> list[Section]:
-    """One section per heading, with the headings above it in the path. `#` inside a code block is not a heading."""
+    """One section per heading, with the headings above it in the path. `#` inside a code block is not a heading.
+
+    Headings written without # count too (see `_implicit_heading`). The style seen first is the outermost. A bold or
+    capital first line is the title of the document, above all other headings.
+    """
     sections: list[Section] = []
     path: list[tuple[int, str]] = []
     blocks: list[str] = []
@@ -154,9 +204,20 @@ def markdown_sections(text: str, title: str, redact: Callable[[str], str] = str)
         checked, separator, _ = redact(f"{name}\n\n{below.strip()}").partition("\n\n")
         return checked if separator else redact(name)
 
+    def start(level: int, name: str, index: int) -> None:
+        close(level)
+        while path and path[-1][0] >= level:
+            path.pop()
+        below = next((text for text in lines[index:index + 3] if text.strip()), "")
+        path.append((level, redact_heading(name, below)))
+
     open_block = False
     lines = text.splitlines(keepends=True)
+    styles: list[str] = []  # styles of headings written without #, outermost first
+    skip = -1  # the line under an underlined heading
     for index, line in enumerate(lines):
+        if index == skip:
+            continue
         marker = _FENCE.match(line)
         if fence:
             blocks[-1] += line
@@ -169,18 +230,27 @@ def markdown_sections(text: str, title: str, redact: Callable[[str], str] = str)
             continue
         heading = _HEADING.match(line.rstrip())
         if heading:
-            level = len(heading[1])
-            close(level)
-            while path and path[-1][0] >= level:
-                path.pop()
             name = (heading[2] or "").strip()
             if name.rstrip("#").endswith(" "):  # "## Leave ##", but not "C#"
                 name = name.rstrip("#").rstrip()
-            if len(name) > _MAX_HEADING_CHARS:  # a paragraph styled as a heading: keep all of it as text
+            long = len(name) > _MAX_HEADING_CHARS
+            start(len(heading[1]), name[:_MAX_HEADING_CHARS], index + 1)
+            if long:  # a paragraph styled as a heading: keep all of it as text
                 blocks.append(name + "\n")
-                name = name[:_MAX_HEADING_CHARS]
-            below = next((text for text in lines[index + 1:index + 4] if text.strip()), "")
-            path.append((level, redact_heading(name, below)))
+            open_block = False
+            continue
+        implicit = None if open_block else _implicit_heading(lines, index)
+        if implicit:
+            style, depth, name = implicit
+            if style == "#":
+                level, skip = depth, index + 1
+            elif style != "numbered" and not path and not sections and not any(block.strip() for block in blocks):
+                level = 0  # the title of the document
+            else:
+                if style not in styles:
+                    styles.append(style)
+                level = 7 + 10 * styles.index(style) + depth - 1
+            start(level, name, index + 1 + (style == "#"))
             open_block = False
             continue
         if open_block or (blocks and not line.strip()):

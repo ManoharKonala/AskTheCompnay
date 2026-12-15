@@ -66,6 +66,56 @@ def test_heading_without_text_is_kept_only_when_nothing_deeper_names_it():
         "a.md > Policy > Office closed on Friday", "a.md > Policy > C#", "a.md > Policy > Leave"]
 
 
+@pytest.mark.parametrize("text", [
+    "SERVICES AGREEMENT FOR PUNE\n\n9. Notice period\n\n9.1 Some text.\n\n9.2 The period is 45 days.\n",
+    "**Services agreement for Pune**\n\n**Notice period**\n\nSome text.\n\nThe period is 45 days.\n",
+    "Services agreement for Pune\n===\n\nNotice period\n-------------\nSome text.\n\nThe period is 45 days.\n",
+    "SERVICES AGREEMENT FOR PUNE\n\nNOTICE PERIOD\nSome text.\n\nThe period is 45 days.\n",
+])
+def test_headings_written_without_hash_name_their_section(text):
+    """Text from Word marks headings by numbers, bold, underlines or capitals. The title stays above every clause."""
+    path = markdown_sections(text, "agr.md")[-1].path.lower()
+
+    assert path in ("agr.md > services agreement for pune > notice period",
+                    "agr.md > services agreement for pune > 9. notice period")
+
+
+def test_numbered_clauses_nest_and_other_styles_go_below_them():
+    text = ("1. DEFINITIONS\n\nWords.\n\n2. Payment\n\n2.1 Late Payment\n\nText.\n\n**Interest**\n\nText.\n\n"
+            "3. Term\n\n3.1 x.\n")
+
+    assert [s.path for s in markdown_sections(text, "a.md")] == [
+        "a.md > 1. DEFINITIONS",
+        "a.md > 2. Payment > 2.1 Late Payment",
+        "a.md > 2. Payment > 2.1 Late Payment > Interest",
+        "a.md > 3. Term",
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "Steps:\n\n1. Open the valve\n\n2. Close the door\n\n3. Sign the record\n",  # numbered steps
+    "**Note:** keep the door shut.\n\n**Important:**\nWear gloves.\n",  # labels
+    "SOP-1001\n\nAC-4411 MX-2002\n",  # codes
+    "---\ntitle: Leave\n---\nText.\n",  # front matter
+    "| A | B |\n|---|---|\n| 1 | 2 |\n",  # table
+    "OK.\n\nShort sentence here.\n\nThis line ends with a colon:\n- item\n",
+    "- first item\n---\nText.\n",  # a list item above a rule
+    "Text that runs on\nNOTICE PERIOD in the middle of a paragraph\n",
+])
+def test_lines_that_only_look_like_headings_stay_text(text):
+    sections = markdown_sections(text, "a.md")
+
+    assert [s.path for s in sections] == ["a.md"]
+    assert "".join(sections[0].units) == text
+
+
+def test_headings_written_without_hash_are_redacted():
+    sections = markdown_sections("**Leave of Jane Doe**\n\nText.\n\n**Pay**\n\nText.\n", "a.md",
+                                 lambda text: text.replace("Jane Doe", "<PERSON>"))
+
+    assert [s.path for s in sections] == ["a.md > Leave of <PERSON>", "a.md > Leave of <PERSON> > Pay"]
+
+
 def test_long_markdown_table_repeats_its_heading_in_every_chunk():
     table = "| Country | Days |\n|---|---|\n" + "".join(f"| Country number {i} | {i} |\n" for i in range(300))
     chunks = build_chunks(markdown_sections("# Leave\n" + table, "t.md"), ["HR"])
