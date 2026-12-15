@@ -1105,7 +1105,7 @@ class Company:
             ("payment", "Payment terms", "Within how many days must invoices of the {s} agreement for {c} be paid?"),
             ("warranty", "Warranty claims", "How long is there to claim warranty under the {s} agreement for {c}?"),
         ]
-        others = ["Staff", "Quality checks", "Confidentiality", "Liability"]
+        others = ["Staff", "Inspections", "Confidentiality", "Liability"]
         styles = ["numbered_clauses", "bold_headings", "underlined_headings", "capital_headings"]
         services = ["cleaning", "catering", "security", "waste disposal"]
 
