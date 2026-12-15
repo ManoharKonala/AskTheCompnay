@@ -79,8 +79,32 @@ docker compose exec ollama ollama pull llama3.1:8b
 | Prometheus / Grafana | http://localhost:9090 / http://localhost:3001 |
 | MinIO console | http://localhost:9001 |
 
+These addresses work on the machine running the stack only: every port is bound to `127.0.0.1`, and Qdrant,
+Redis and Grafana need the `QDRANT_API_KEY`, `REDIS_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` from `.env`.
+
 The first admin is created from `BOOTSTRAP_ADMIN_USER` / `BOOTSTRAP_ADMIN_PASSWORD`. Set
 `AUTH_MODE=oidc` and the `OIDC_*` variables to use SSO instead (see `.env.example`).
+
+### Serving other people (HTTPS)
+
+Set `APP_DOMAIN`, `CADDY_TLS`, `NEXT_PUBLIC_API_URL=https://<APP_DOMAIN>/api`, `CORS_ORIGINS=https://<APP_DOMAIN>`,
+`COOKIE_SECURE=true` and `APP_ENV=production` in `.env`, then:
+
+```bash
+docker compose --profile https up -d --build
+```
+
+Caddy is then the only service reachable from other machines: the web app at `https://<APP_DOMAIN>`, the API under
+`/api`. `CADDY_TLS=internal` needs no internet (install Caddy's root certificate on the clients), an email address
+gets a Let's Encrypt certificate, and `/certs/cert.pem /certs/key.pem` uses your own from `./certs`. Outside
+`APP_ENV=dev` the API refuses to start with a missing secret, a placeholder from `.env.example` or
+`COOKIE_SECURE=false`.
+
+### Upgrading an existing installation
+
+Add `QDRANT_API_KEY`, `REDIS_PASSWORD` and `GRAFANA_ADMIN_PASSWORD` to `.env` (compose stops with a message naming
+any that is missing), then `docker compose up -d --build`. The API adds the `username` column to the audit log on
+start. Logins now last `SESSION_MINUTES` (8 hours), and removing a user's group takes effect at once.
 
 ## Development
 

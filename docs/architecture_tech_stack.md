@@ -245,7 +245,13 @@ Qdrant collection `ask_the_company`: default 1024-dim cosine vector (dense), spa
 | Workspace scoping of cache, versions and admin views | `search.py`, `ingestion/pipeline.py`, `main.py` |
 | PII redaction before embedding and in audit logs; fail closed | `ingestion/parsers.py`, `main.py` |
 | Upload validation: extension allowlist, size cap, sanitised filename, known groups only | `main.py` |
-| No default secrets: startup refuses missing or known-insecure values | `config.py` (`validate_runtime_secrets`) |
+| No default secrets: startup refuses missing, known-insecure or placeholder values and insecure cookies | `config.py` (`validate_runtime_secrets`) |
+| Qdrant API key and Redis password; every port bound to `127.0.0.1`, only Caddy published | `docker-compose.yml`, `src/db/connection.py` |
+| HTTPS through Caddy (profile `https`), security headers, `/metrics` not exposed | `Caddyfile` |
+| Groups and workspace of built-in accounts read from the database on every request | `main.py` (`_with_current_access`) |
+| Every query audit row names the person, SSO users included | `main.py` (`_record_query`), migration 0003 |
+| A file that other groups can read is only replaced on confirmation, by someone who can read it | `main.py`, `ingestion/pipeline.py` |
+| Secrets kept out of images | `.dockerignore` |
 | HttpOnly session cookie, CSRF header for cookie-authenticated writes, CORS allowlist | `main.py` |
 | OIDC: JWKS signature, issuer, audience, expiry; group claim and group allowlists; email-domain allowlist | `src/auth/oidc.py` |
 | Rate limits on login, register, SSO session and query | `main.py` (slowapi) |
