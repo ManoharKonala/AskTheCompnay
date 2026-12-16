@@ -243,8 +243,8 @@ UNVERIFIED (need Docker / live services):
 - Async LLM path against real Ollama: `POST /query` as admin after `POST /ingest`.
 
 Left for the owner:
-- `sentient_foundation_pitch_deck.md` is a grant pitch and was not rewritten; line 35 still says
-  "Kubernetes-native", which the code does not support.
+- `sentient_foundation_pitch_deck.md` was rewritten to match the code and the measured results, with a
+  "Not done yet" list. Update its numbers and that list when either changes.
 - `src/check.txt` (owner note): check present retrieval, embedding and generation quality. The live
   `python tests/evaluation.py` run above is the starting point.
 
