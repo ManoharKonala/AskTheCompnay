@@ -32,10 +32,13 @@ jobs:
         include:
           - { design: app, shard: 1/1 }
           - { design: document, shard: 1/1 }
-          - { design: whole, shard: 1/4 }
-          - { design: whole, shard: 2/4 }
-          - { design: whole, shard: 3/4 }
-          - { design: whole, shard: 4/4 }
+          # 2,048-token chunks make the reranker slow on CPU: four parts ran past the 350-minute limit.
+          - { design: whole, shard: 1/6 }
+          - { design: whole, shard: 2/6 }
+          - { design: whole, shard: 3/6 }
+          - { design: whole, shard: 4/6 }
+          - { design: whole, shard: 5/6 }
+          - { design: whole, shard: 6/6 }
     env:
       APP_ENV: dev
       POSTGRES_USER: askthecompany
