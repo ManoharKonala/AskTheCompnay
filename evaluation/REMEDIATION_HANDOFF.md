@@ -296,7 +296,7 @@ few questions, so recheck it on a larger set.
 
 ### The large set
 
-`tests/large_set.py` generates a made-up company: 348 documents and 207 questions, of which 61 are held out (whole
+`tests/large_set.py` generates a made-up company: 368 documents and 247 questions, of which 66 answerable ones are held out (whole
 families of questions, reported only as totals). `python -m tests.large_report --design app` scores chunking and search;
 `--answers` also asks the LLM. `.github/workflows/large_set.yml` runs the chunking designs (`tests/chunk_designs.py`).
 
@@ -347,6 +347,28 @@ The top 5 before reranking already held all of them, so fewer candidates may cut
 The fourth run uses the final name labels. For each question it also builds the prompt as if only the first 5, 8, 10 or
 15 candidates had been reranked. Rule, written before that run: take the smallest number that reads at most one open
 question and no held-out question fewer than 20 candidates do.
+
+The fourth run (6f41bc0), final name labels, 130 open and 54 held-out answerable questions: `app` 114 and 46
+(median prompt 713 tokens), `document` 124 and 52 (1,688), `whole` 130 and 54 (about 2,600 to 3,400).
+
+The sixth run (5302833) adds 20 agreements whose headings have no `#` (F-053) and splits `whole` into six parts so it
+finishes. 158 open and 66 held-out answerable questions, needed text in the prompt:
+
+| Design | Open | Held out | Median prompt | Longest prompt | Median search (4 CPU cores) |
+|---|---|---|---|---|---|
+| `app` | 141 | 58 | 938 tokens | 5,329 | 48 s |
+| `document` | 151 | 64 | 1,884 tokens | 5,861 | 57 s |
+| `whole` | 158 | 66 | 3,003 to 4,691 tokens | 6,253 | 148 to 328 s |
+
+By the rule, `whole` wins again: 17 open and 8 held-out questions more than `app`, 7 and 2 more than `document`. `app`
+misses the 16 questions whose policies name their country only in the scope section and 1 numbered clause. The
+longest prompt fits the 8,192-token context (`LLM_CONTEXT_TOKENS`). Search times of the `whole` parts are not
+comparable with each other: six jobs ran at once on shared runners. Not adopted yet: the owner decides, and the answers
+on the large set (`--answers`) have not been compared, so a prompt four times longer may cost more answer quality and
+time than it gains.
+
+Reranked candidates: with 15 instead of 20, `app` reads 3 open questions fewer (138 against 141), so by the rule above
+20 stays.
 
 Limits of the set: one person wrote the documents and the questions, the documents come from templates, and there are
 no PDF or Word files in it. It compares designs; it does not predict the score on a customer's documents.
